@@ -1,7 +1,6 @@
 package adapters
 
 import (
-	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -166,9 +165,11 @@ func (c *ClaudeAdapter) listAllSessions(claudeProjectsDir string, limit int) ([]
 }
 
 // parseSessionMetadata extracts metadata from a Claude Code session file.
-// It reads the first few lines to get the summary and first user message.
+// It streams the whole file to get the summary, the first user message and the
+// number of user messages. Records over maxRecordBytes are left out of these;
+// GetSession reports them as omitted messages.
 func (c *ClaudeAdapter) parseSessionMetadata(filePath, projectPath string) (Session, error) {
-	file, err := os.Open(filePath)
+	file, content, stat, err := openSnapshot(filePath, 0)
 	if err != nil {
 		return Session{}, fmt.Errorf("failed to read session file: %w", err)
 	}
@@ -180,15 +181,12 @@ func (c *ClaudeAdapter) parseSessionMetadata(filePath, projectPath string) (Sess
 	session.ProjectPath = projectPath
 	session.FilePath = filePath
 
-	// Get file modification time as a fallback timestamp
-	if stat, err := os.Stat(filePath); err == nil {
-		session.Timestamp = stat.ModTime()
-	}
+	session.Timestamp = stat.ModTime()
 
 	// Fast check: does this file contain ANY user messages?
 	// We look for `"type":"user"` which appears in user message entries.
 	// This is much faster than JSON parsing and allows us to skip empty sessions early.
-	hasUserMessages, err := readerContains(file, []byte(`"type":"user"`))
+	hasUserMessages, err := readerContains(content, []byte(`"type":"user"`))
 	if err != nil {
 		return Session{}, fmt.Errorf("failed to read session file: %w", err)
 	}
@@ -199,18 +197,31 @@ func (c *ClaudeAdapter) parseSessionMetadata(filePath, projectPath string) (Sess
 	}
 
 	// File has user messages - do full JSON parse to get exact count and first message
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return Session{}, fmt.Errorf("failed to read session file: %w", err)
-	}
-	scanner := bufio.NewScanner(file)
 	foundFirstMessage := false
 	userMessageCount := 0
 	projectPathFromLog := ""
+	reader := newJSONLReader(io.NewSectionReader(file, 0, stat.Size()), func(head []byte) bool {
+		if projectPathFromLog == "" {
+			return true // Any type of record can hold the project path
+		}
+		h := parseRecordHead(head, "message")
+		return h.Type == "" || h.Type == "summary" || (h.Type == "user" && !h.Sidechain)
+	})
 
 	// Read through the file to find summary and first user message
-	for scanner.Scan() {
+	for {
+		record, err := reader.next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return Session{}, fmt.Errorf("error reading session file: %w", err)
+		}
+		if record.tooLarge {
+			continue
+		}
 		var msg claudeMessage
-		if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
+		if err := json.Unmarshal(record.data, &msg); err != nil {
 			continue // Skip malformed lines
 		}
 
@@ -262,10 +273,6 @@ func (c *ClaudeAdapter) parseSessionMetadata(filePath, projectPath string) (Sess
 				foundFirstMessage = true
 			}
 		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		return session, fmt.Errorf("error reading session file: %w", err)
 	}
 
 	// If no valid first message was found, use a placeholder

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -15,15 +16,20 @@ import (
 
 // CodexAdapter implements SessionAdapter for OpenAI Codex CLI sessions.
 // Codex stores sessions as JSONL files in ~/.codex/sessions and ~/.codex/archived_sessions
-// Files are named rollout-*.jsonl and contain structured log entries.
+// Files are named rollout-*.jsonl, or rollout-*.jsonl.zst once compressed, and
+// contain structured log entries.
 type CodexAdapter struct {
 	homeDir string
 
-	// scans remembers how far each rollout has been read. Rollouts are only
-	// ever appended to, so listing sessions again reads just the new part.
+	// scans remembers how far each rollout has been read, by its uncompressed
+	// name. Rollouts are only ever appended to, so listing sessions again
+	// reads just the new part.
 	// scanMu is held while scanning, so overlapping requests share one pass.
 	scanMu sync.Mutex
-	scans  map[string]*codexScan
+	scans  map[rolloutPart]*codexScan
+
+	headerMu sync.Mutex
+	headers  map[string]rolloutHeader
 }
 
 // codexScan is the metadata found in the first offset bytes of a rollout.
@@ -90,53 +96,29 @@ func parseCodexTimestamp(ts string) (time.Time, error) {
 // ListSessions returns all Codex sessions for the given project.
 // If projectPath is empty, returns sessions from ALL projects.
 func (c *CodexAdapter) ListSessions(projectPath string, limit int) ([]Session, error) {
-	codexHome := filepath.Join(c.homeDir, ".codex")
-	sessionDirs := []string{
-		filepath.Join(codexHome, "sessions"),
-		filepath.Join(codexHome, "archived_sessions"),
-	}
-
-	// If no project path specified, list sessions from ALL projects
-	if projectPath == "" {
-		return c.listAllSessions(sessionDirs, limit)
-	}
-
-	// Get absolute path and resolve symlinks
-	projectPath, err := filepath.Abs(projectPath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get absolute path: %w", err)
-	}
-	projectPath, err = filepath.EvalSymlinks(projectPath)
-	if err != nil {
-		projectPath, _ = filepath.Abs(projectPath) // Fallback if symlink resolution fails
-	}
-
-	// Find all rollout files
-	var allFiles []string
-	for _, dir := range sessionDirs {
-		files, err := c.findRolloutFiles(dir)
+	if projectPath != "" {
+		// Get absolute path and resolve symlinks
+		absolute, err := filepath.Abs(projectPath)
 		if err != nil {
-			continue // Skip directories that don't exist
+			return nil, fmt.Errorf("failed to get absolute path: %w", err)
 		}
-		allFiles = append(allFiles, files...)
+		projectPath = absolute
+		if resolved, err := filepath.EvalSymlinks(absolute); err == nil {
+			projectPath = resolved
+		}
 	}
 
-	if len(allFiles) == 0 {
-		return []Session{}, nil
-	}
-
-	// Parse each file and filter by project path
-	var sessions []Session
-	for _, file := range allFiles {
-		info, err := c.scanRolloutFile(file)
-		if err != nil || !info.CWDMatches(projectPath) {
+	sessions := []Session{}
+	for _, file := range c.currentRollouts(c.rolloutFiles()) {
+		info, err := c.scanSession(file)
+		if err != nil || info.CWD == "" || projectPath != "" && !info.CWDMatches(projectPath) {
 			continue
 		}
 
 		session := Session{
 			ID:               info.ID,
 			Source:           "codex",
-			ProjectPath:      projectPath,
+			ProjectPath:      info.CWD,
 			FirstMessage:     info.FirstUserMessage,
 			UserMessageCount: info.UserMessageCount,
 			FilePath:         info.FilePath,
@@ -167,58 +149,39 @@ func (c *CodexAdapter) ListSessions(projectPath string, limit int) ([]Session, e
 	return sessions, nil
 }
 
-// listAllSessions lists sessions from all projects.
-func (c *CodexAdapter) listAllSessions(sessionDirs []string, limit int) ([]Session, error) {
-	var allFiles []string
-	for _, dir := range sessionDirs {
-		files, err := c.findRolloutFiles(dir)
+// scanSession extracts the information of the session whose newest rollout is
+// given, combining all of its parts.
+func (c *CodexAdapter) scanSession(current string) (*sessionInfo, error) {
+	parts, _ := c.sessionParts(current)
+	var session sessionInfo
+	for _, part := range parts {
+		info, err := c.scanRollout(part)
 		if err != nil {
+			if part.path != current {
+				continue // Still list the session; reading it reports the error
+			}
+			return nil, err
+		}
+		if session.ID == "" {
+			session = *info
 			continue
 		}
-		allFiles = append(allFiles, files...)
+		session.UserMessageCount += info.UserMessageCount
+		if session.CWD == "" {
+			session.CWD = info.CWD
+		}
+		if session.FirstUserMessage == "" {
+			session.FirstUserMessage = info.FirstUserMessage
+			session.FirstMessageTimestamp = info.FirstMessageTimestamp
+		}
 	}
-
-	if len(allFiles) == 0 {
-		return []Session{}, nil
-	}
-
-	var allSessions []Session
-	for _, file := range allFiles {
-		info, err := c.scanRolloutFile(file)
-		if err != nil || info.CWD == "" {
-			continue
-		}
-
-		session := Session{
-			ID:               info.ID,
-			Source:           "codex",
-			ProjectPath:      info.CWD,
-			FirstMessage:     info.FirstUserMessage,
-			UserMessageCount: info.UserMessageCount,
-			FilePath:         info.FilePath,
-		}
-
-		// Parse timestamp
-		tsStr := info.FirstMessageTimestamp
-		if tsStr == "" {
-			tsStr = info.SessionMetaTimestamp
-		}
-		if ts, err := parseCodexTimestamp(tsStr); err == nil {
-			session.Timestamp = ts
-		}
-
-		allSessions = append(allSessions, session)
-	}
-
-	// Sort by timestamp (newest first)
-	sort.Slice(allSessions, func(i, j int) bool {
-		return allSessions[i].Timestamp.After(allSessions[j].Timestamp)
-	})
-
-	return allSessions, nil
+	session.FilePath = current
+	return &session, nil
 }
 
-// findRolloutFiles recursively finds all rollout-*.jsonl files in a directory.
+// findRolloutFiles recursively finds all rollouts in a directory, compressed or
+// not. A rollout present in both forms is about to lose one of them, and is
+// returned once.
 func (c *CodexAdapter) findRolloutFiles(root string) ([]string, error) {
 	if _, err := os.Stat(root); os.IsNotExist(err) {
 		return nil, err
@@ -229,9 +192,15 @@ func (c *CodexAdapter) findRolloutFiles(root string) ([]string, error) {
 		if err != nil {
 			return nil // Skip inaccessible files
 		}
-		if !info.IsDir() && strings.HasPrefix(info.Name(), "rollout-") && strings.HasSuffix(info.Name(), ".jsonl") {
-			files = append(files, path)
+		if info.IsDir() || !strings.HasPrefix(info.Name(), "rollout-") || !strings.HasSuffix(plainRolloutPath(info.Name()), ".jsonl") {
+			return nil
 		}
+		if isCompressed(path) {
+			if _, err := os.Stat(plainRolloutPath(path)); err == nil {
+				return nil
+			}
+		}
+		files = append(files, path)
 		return nil
 	})
 
@@ -254,13 +223,15 @@ func wantCodexMetadata(head []byte) bool {
 		isCodexMessage(h) && (h.NestedRole == "" || h.NestedRole == "user")
 }
 
-// scanRolloutFile reads a Codex rollout file to extract session information,
+// scanRollout reads part of a Codex rollout to extract session information,
 // resuming from the previous scan if the file has only grown since.
-func (c *CodexAdapter) scanRolloutFile(filePath string) (*sessionInfo, error) {
+func (c *CodexAdapter) scanRollout(part rolloutPart) (*sessionInfo, error) {
 	c.scanMu.Lock()
 	defer c.scanMu.Unlock()
 
-	scan := c.scans[filePath]
+	filePath := part.path
+	key := rolloutPart{path: plainRolloutPath(filePath), end: part.end}
+	scan := c.scans[key]
 	if scan != nil {
 		stat, err := os.Stat(filePath)
 		if err != nil {
@@ -270,20 +241,23 @@ func (c *CodexAdapter) scanRolloutFile(filePath string) (*sessionInfo, error) {
 			scan = nil // Replaced or rewritten: start over
 		} else if stat.Size() == scan.stat.Size() && stat.ModTime().Equal(scan.stat.ModTime()) {
 			info := scan.latest
+			info.FilePath = filePath // It may have switched form while being opened
 			return &info, nil
+		} else if isCompressed(filePath) {
+			scan = nil // Compressed files are never appended to
 		}
 	}
 	if scan == nil {
 		scan = &codexScan{info: sessionInfo{FilePath: filePath}}
 	}
 
-	file, content, stat, err := openSnapshot(filePath, scan.offset)
+	content, err := part.open(scan.offset)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read rollout file: %w", err)
 	}
-	defer file.Close()
+	defer content.Close()
 
-	next := codexScan{info: scan.info, stat: stat}
+	next := codexScan{info: scan.info, stat: content.info}
 	next.latest = next.info
 	reader := newJSONLReader(content, wantCodexMetadata)
 	for {
@@ -307,9 +281,9 @@ func (c *CodexAdapter) scanRolloutFile(filePath string) (*sessionInfo, error) {
 	next.offset = scan.offset + reader.offset
 
 	if c.scans == nil {
-		c.scans = make(map[string]*codexScan)
+		c.scans = make(map[rolloutPart]*codexScan)
 	}
-	c.scans[filePath] = &next
+	c.scans[key] = &next
 	info := next.latest
 	return &info, nil
 }
@@ -372,33 +346,6 @@ func (info *sessionInfo) setCWD(payload map[string]interface{}) {
 		info.CWD = resolved
 	} else {
 		info.CWD = filepath.Clean(cwd)
-	}
-}
-
-// rolloutID returns a rollout's session ID, normally from its first line.
-func rolloutID(filePath string) (string, error) {
-	file, content, _, err := openSnapshot(filePath, 0)
-	if err != nil {
-		return "", err
-	}
-	defer file.Close()
-
-	reader := newJSONLReader(content, func(head []byte) bool {
-		h := parseRecordHead(head, "payload")
-		return h.Type == "" || h.Type == "session_meta"
-	})
-	for {
-		record, err := reader.next()
-		if err != nil {
-			return "", err
-		}
-		var entry codexEntry
-		if record.tooLarge || json.Unmarshal(record.data, &entry) != nil || entry.Type != "session_meta" {
-			continue
-		}
-		if id, ok := entry.Payload["id"].(string); ok && id != "" {
-			return id, nil
-		}
 	}
 }
 
@@ -520,53 +467,49 @@ func (c *CodexAdapter) extractFirstLine(text string) string {
 
 // GetSession retrieves the full content of a Codex session with pagination.
 func (c *CodexAdapter) GetSession(sessionID string, page, pageSize int) ([]Message, error) {
-	// Find the session file by scanning all rollout files
-	codexHome := filepath.Join(c.homeDir, ".codex")
-	sessionDirs := []string{
-		filepath.Join(codexHome, "sessions"),
-		filepath.Join(codexHome, "archived_sessions"),
-	}
-
-	var sessionFile string
-	for _, dir := range sessionDirs {
-		files, err := c.findRolloutFiles(dir)
-		if err != nil {
-			continue
-		}
-
-		for _, file := range files {
-			if id, err := rolloutID(file); err == nil && id == sessionID {
-				sessionFile = file
-				break
-			}
-		}
-
-		if sessionFile != "" {
-			break
-		}
-	}
-
-	if sessionFile == "" {
+	files := c.currentRollouts(c.rolloutFiles())
+	i := slices.IndexFunc(files, func(file string) bool {
+		header, err := c.readHeader(file)
+		return err == nil && header.ID == sessionID
+	})
+	if i < 0 {
 		return nil, fmt.Errorf("session not found: %s", sessionID)
 	}
 
 	return collectPage(page, pageSize, func(visit func(Message) error) error {
-		return c.visitRollout(sessionFile, visit)
+		return c.visitSession(files[i], visit)
 	})
 }
 
 // VisitMessages implements MessageVisitor.
 func (c *CodexAdapter) VisitMessages(session Session, visit func(Message) error) error {
-	return c.visitRollout(session.FilePath, visit)
+	return c.visitSession(session.FilePath, visit)
 }
 
-// visitRollout reads the messages of a Codex rollout file one at a time.
-func (c *CodexAdapter) visitRollout(filePath string, visit func(Message) error) error {
-	file, content, _, err := openSnapshot(filePath, 0)
+// visitSession reads the messages of the session whose newest rollout is given,
+// one at a time and across all of its parts.
+func (c *CodexAdapter) visitSession(current string, visit func(Message) error) error {
+	parts, complete := c.sessionParts(current)
+	if !complete {
+		if err := visit(missingHistoryMessage()); err != nil {
+			return err
+		}
+	}
+	for _, part := range parts {
+		if err := c.visitRollout(part, visit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// visitRollout reads the messages in part of a Codex rollout one at a time.
+func (c *CodexAdapter) visitRollout(part rolloutPart, visit func(Message) error) error {
+	content, err := part.open(0)
 	if err != nil {
 		return fmt.Errorf("failed to open rollout file: %w", err)
 	}
-	defer file.Close()
+	defer content.Close()
 
 	reader := newJSONLReader(content, func(head []byte) bool {
 		return isCodexMessage(parseRecordHead(head, "payload"))
@@ -670,7 +613,7 @@ func (c *CodexAdapter) SearchSessions(projectPath, query string, limit int) ([]S
 
 		// Search through full session content
 		found, err := anyMessageContains(query, func(visit func(Message) error) error {
-			return c.visitRollout(session.FilePath, visit)
+			return c.VisitMessages(session, visit)
 		})
 		if err != nil {
 			continue

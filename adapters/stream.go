@@ -276,6 +276,15 @@ func omittedMessage(role string, timestamp time.Time, size int64, reason string)
 	}
 }
 
+// missingHistoryMessage stands in for the start of a session whose file is gone.
+func missingHistoryMessage() Message {
+	return Message{
+		Role:      "system",
+		Content:   "[ai-sessions: the earlier part of this session could not be found]",
+		Truncated: true,
+	}
+}
+
 func recordTooLargeReason() string {
 	return fmt.Sprintf("records over %s are not read", formatMB(maxRecordBytes))
 }

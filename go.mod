@@ -2,7 +2,10 @@ module github.com/yoavf/ai-sessions-mcp
 
 go 1.25.13
 
-require github.com/modelcontextprotocol/go-sdk v1.7.0
+require (
+	github.com/klauspost/compress v1.21.0
+	github.com/modelcontextprotocol/go-sdk v1.7.0
+)
 
 require (
 	github.com/dustin/go-humanize v1.0.1 // indirect

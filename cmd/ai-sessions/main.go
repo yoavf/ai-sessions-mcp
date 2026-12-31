@@ -264,7 +264,7 @@ func addSearchSessionsTool(server *mcp.Server, adaptersMap map[string]adapters.S
 // A variable so tests can lower it.
 var maxIndexedBytes = 16 << 20
 
-const partialIndexNotice = "This session is too large to index in full. Some of its messages cannot be found by searching; use get_session to read them."
+const partialIndexNotice = "Not all of this session is indexed. Some of its messages cannot be found by searching; use get_session to read them."
 
 // indexing holds a token while sessions are being indexed. Clients retry calls
 // that time out, and overlapping runs would repeat the same work.
@@ -289,13 +289,18 @@ func indexSessions(ctx context.Context, adaptersMap map[string]adapters.SessionA
 		adaptersToQuery = adaptersMap
 	}
 
+	// Most adapters only find sessions recorded under the exact path given
+	projectPaths := []string{""}
+	if projectPath != "" {
+		var err error
+		if projectPaths, err = cache.ProjectPaths(projectPath); err != nil {
+			return err
+		}
+	}
+
 	// Index sessions from each adapter
 	for _, adapter := range adaptersToQuery {
-		sessions, err := adapter.ListSessions(projectPath, 0) // Get all sessions
-		if err != nil {
-			log.Printf("Error listing sessions for %s: %v", adapter.Name(), err)
-			continue
-		}
+		sessions := listProjectSessions(adapter, projectPaths)
 
 		for _, session := range sessions {
 			if ctx.Err() != nil {
@@ -333,6 +338,29 @@ func indexSessions(ctx context.Context, adaptersMap map[string]adapters.SessionA
 	}
 
 	return nil
+}
+
+// listProjectSessions returns all of an adapter's sessions recorded under any
+// of the given names of a project, each of them once.
+func listProjectSessions(adapter adapters.SessionAdapter, projectPaths []string) []adapters.Session {
+	var sessions []adapters.Session
+	// A file can hold many sessions, and a session can be split over files.
+	type key struct{ id, file string }
+	listed := make(map[key]bool)
+	for _, path := range projectPaths {
+		found, err := adapter.ListSessions(path, 0)
+		if err != nil {
+			log.Printf("Error listing sessions for %s: %v", adapter.Name(), err)
+			continue
+		}
+		for _, session := range found {
+			if k := (key{session.ID, session.FilePath}); !listed[k] {
+				listed[k] = true
+				sessions = append(sessions, session)
+			}
+		}
+	}
+	return sessions
 }
 
 var errIndexFull = errors.New("index content limit reached")

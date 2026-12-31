@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -54,6 +55,10 @@ func NewCache(dbPath string) (*Cache, error) {
 		db.Close()
 		return nil, fmt.Errorf("failed to update schema: %w", err)
 	}
+	if err := expireSplitCodexSessions(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to update index: %w", err)
+	}
 
 	return &Cache{db: db}, nil
 }
@@ -77,6 +82,29 @@ func addTruncatedColumn(db *sql.DB) error {
 		return nil
 	}
 	return alterErr
+}
+
+// expireSplitCodexSessions marks for reindexing, once, the Codex sessions that
+// continue in a second file (rollout-<time>-<session>_<rollout>.jsonl). Before
+// version 1 of the index, only the text of one of the files was indexed.
+func expireSplitCodexSessions(db *sql.DB) error {
+	var version int
+	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version >= 1 {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE sessions SET file_mtime = 0
+		WHERE source = 'codex' AND file_path LIKE '%rollout-%\_%' ESCAPE '\'`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("PRAGMA user_version = 1"); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Close closes the database connection
@@ -150,10 +178,13 @@ func (c *Cache) indexSession(session adapters.Session, content string, truncated
 	return tx.Commit()
 }
 
-// NeedsReindex checks if a session needs to be reindexed based on file modification time
+// NeedsReindex checks if a session needs to be reindexed based on file
+// modification time. If the file was only moved, for example by being archived
+// or compressed, the new location is recorded instead.
 func (c *Cache) NeedsReindex(sessionID string, filePath string) (bool, error) {
 	var cachedMtime int64
-	err := c.db.QueryRow("SELECT file_mtime FROM sessions WHERE id = ?", sessionID).Scan(&cachedMtime)
+	var cachedPath string
+	err := c.db.QueryRow("SELECT file_mtime, file_path FROM sessions WHERE id = ?", sessionID).Scan(&cachedMtime, &cachedPath)
 
 	if err == sql.ErrNoRows {
 		return true, nil // Not indexed yet
@@ -167,7 +198,56 @@ func (c *Cache) NeedsReindex(sessionID string, filePath string) (bool, error) {
 		return false, fmt.Errorf("failed to stat file: %w", err)
 	}
 
-	return fileInfo.ModTime().Unix() > cachedMtime, nil
+	if fileInfo.ModTime().Unix() > cachedMtime {
+		return true, nil
+	}
+	if cachedPath != filePath {
+		if _, err := os.Stat(cachedPath); os.IsNotExist(err) {
+			if _, err := c.db.Exec("UPDATE sessions SET file_path = ? WHERE id = ?", filePath, sessionID); err != nil {
+				return false, fmt.Errorf("failed to update file path: %w", err)
+			}
+		}
+	}
+	return false, nil
+}
+
+// ProjectPaths returns the names under which a project's sessions may be
+// recorded: the path as given, its absolute and symlink-resolved forms, and any
+// indexed path that leads to the same directory. Some sources record the
+// resolved path and others the path the user typed.
+func (c *Cache) ProjectPaths(projectPath string) ([]string, error) {
+	resolved := adapters.ResolveProjectPath(projectPath)
+	paths := []string{projectPath}
+	add := func(path string) {
+		if !slices.Contains(paths, path) {
+			paths = append(paths, path)
+		}
+	}
+	if absolute, err := filepath.Abs(projectPath); err == nil {
+		add(absolute)
+	}
+	add(resolved)
+
+	rows, err := c.db.Query("SELECT DISTINCT project_path FROM sessions")
+	if err != nil {
+		return nil, fmt.Errorf("failed to list indexed projects: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var indexed string
+		if err := rows.Scan(&indexed); err != nil {
+			return nil, fmt.Errorf("failed to read indexed project: %w", err)
+		}
+		// Some sessions have no usable path; those must not resolve to the
+		// directory this server happens to run in.
+		if filepath.IsAbs(indexed) && adapters.ResolveProjectPath(indexed) == resolved {
+			add(indexed)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to list indexed projects: %w", err)
+	}
+	return paths, nil
 }
 
 // SearchResult represents a search result with score and matching snippet
@@ -223,8 +303,14 @@ func (c *Cache) Search(query string, source string, projectPath string, limit in
 		args = append(args, source)
 	}
 	if projectPath != "" {
-		sqlQuery += " AND s.project_path = ?"
-		args = append(args, projectPath)
+		paths, err := c.ProjectPaths(projectPath)
+		if err != nil {
+			return nil, err
+		}
+		sqlQuery += " AND s.project_path IN (?" + strings.Repeat(", ?", len(paths)-1) + ")"
+		for _, path := range paths {
+			args = append(args, path)
+		}
 	}
 
 	rows, err := c.db.Query(sqlQuery, args...)

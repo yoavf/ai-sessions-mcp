@@ -397,7 +397,7 @@ func TestSearchReportsPartiallyIndexedSession(t *testing.T) {
 		}
 		return result.Content[0].(*mcp.TextContent).Text
 	}
-	if text := search("needle"); !strings.Contains(text, `"partially_indexed": "This session is too large`) {
+	if text := search("needle"); !strings.Contains(text, `"partially_indexed": "Not all of this session is indexed`) {
 		t.Errorf("result does not say that the index is partial: %s", text)
 	}
 	if text := search("omitted"); !strings.Contains(text, `"count": 0`) {

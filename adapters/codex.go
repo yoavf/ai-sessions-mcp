@@ -15,12 +15,14 @@ import (
 
 // CodexAdapter implements SessionAdapter for OpenAI Codex CLI sessions.
 // Codex stores sessions as JSONL files in ~/.codex/sessions and ~/.codex/archived_sessions
-// Files are named rollout-*.jsonl and contain structured log entries.
+// Files are named rollout-*.jsonl, or rollout-*.jsonl.zst once compressed, and
+// contain structured log entries.
 type CodexAdapter struct {
 	homeDir string
 
-	// scans remembers how far each rollout has been read. Rollouts are only
-	// ever appended to, so listing sessions again reads just the new part.
+	// scans remembers how far each rollout has been read, by its uncompressed
+	// name. Rollouts are only ever appended to, so listing sessions again
+	// reads just the new part.
 	// scanMu is held while scanning, so overlapping requests share one pass.
 	scanMu sync.Mutex
 	scans  map[string]*codexScan
@@ -218,7 +220,9 @@ func (c *CodexAdapter) listAllSessions(sessionDirs []string, limit int) ([]Sessi
 	return allSessions, nil
 }
 
-// findRolloutFiles recursively finds all rollout-*.jsonl files in a directory.
+// findRolloutFiles recursively finds all rollouts in a directory, compressed or
+// not. A rollout present in both forms is about to lose one of them, and is
+// returned once.
 func (c *CodexAdapter) findRolloutFiles(root string) ([]string, error) {
 	if _, err := os.Stat(root); os.IsNotExist(err) {
 		return nil, err
@@ -229,9 +233,15 @@ func (c *CodexAdapter) findRolloutFiles(root string) ([]string, error) {
 		if err != nil {
 			return nil // Skip inaccessible files
 		}
-		if !info.IsDir() && strings.HasPrefix(info.Name(), "rollout-") && strings.HasSuffix(info.Name(), ".jsonl") {
-			files = append(files, path)
+		if info.IsDir() || !strings.HasPrefix(info.Name(), "rollout-") || !strings.HasSuffix(plainRolloutPath(info.Name()), ".jsonl") {
+			return nil
 		}
+		if isCompressed(path) {
+			if _, err := os.Stat(plainRolloutPath(path)); err == nil {
+				return nil
+			}
+		}
+		files = append(files, path)
 		return nil
 	})
 
@@ -260,7 +270,8 @@ func (c *CodexAdapter) scanRolloutFile(filePath string) (*sessionInfo, error) {
 	c.scanMu.Lock()
 	defer c.scanMu.Unlock()
 
-	scan := c.scans[filePath]
+	key := plainRolloutPath(filePath)
+	scan := c.scans[key]
 	if scan != nil {
 		stat, err := os.Stat(filePath)
 		if err != nil {
@@ -270,18 +281,21 @@ func (c *CodexAdapter) scanRolloutFile(filePath string) (*sessionInfo, error) {
 			scan = nil // Replaced or rewritten: start over
 		} else if stat.Size() == scan.stat.Size() && stat.ModTime().Equal(scan.stat.ModTime()) {
 			info := scan.latest
+			info.FilePath = filePath // It may have switched form while being opened
 			return &info, nil
+		} else if isCompressed(filePath) {
+			scan = nil // Compressed files are never appended to
 		}
 	}
 	if scan == nil {
 		scan = &codexScan{info: sessionInfo{FilePath: filePath}}
 	}
 
-	file, content, stat, err := openSnapshot(filePath, scan.offset)
+	content, stat, err := openRollout(filePath, scan.offset)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read rollout file: %w", err)
 	}
-	defer file.Close()
+	defer content.Close()
 
 	next := codexScan{info: scan.info, stat: stat}
 	next.latest = next.info
@@ -309,7 +323,7 @@ func (c *CodexAdapter) scanRolloutFile(filePath string) (*sessionInfo, error) {
 	if c.scans == nil {
 		c.scans = make(map[string]*codexScan)
 	}
-	c.scans[filePath] = &next
+	c.scans[key] = &next
 	info := next.latest
 	return &info, nil
 }
@@ -377,11 +391,11 @@ func (info *sessionInfo) setCWD(payload map[string]interface{}) {
 
 // rolloutID returns a rollout's session ID, normally from its first line.
 func rolloutID(filePath string) (string, error) {
-	file, content, _, err := openSnapshot(filePath, 0)
+	content, _, err := openRollout(filePath, 0)
 	if err != nil {
 		return "", err
 	}
-	defer file.Close()
+	defer content.Close()
 
 	reader := newJSONLReader(content, func(head []byte) bool {
 		h := parseRecordHead(head, "payload")
@@ -562,11 +576,11 @@ func (c *CodexAdapter) VisitMessages(session Session, visit func(Message) error)
 
 // visitRollout reads the messages of a Codex rollout file one at a time.
 func (c *CodexAdapter) visitRollout(filePath string, visit func(Message) error) error {
-	file, content, _, err := openSnapshot(filePath, 0)
+	content, _, err := openRollout(filePath, 0)
 	if err != nil {
 		return fmt.Errorf("failed to open rollout file: %w", err)
 	}
-	defer file.Close()
+	defer content.Close()
 
 	reader := newJSONLReader(content, func(head []byte) bool {
 		return isCodexMessage(parseRecordHead(head, "payload"))

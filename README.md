@@ -154,7 +154,7 @@ The server reads session files stored locally by various CLI coding agents:
 
 - **Claude Code**: `~/.claude/projects/[PROJECT_DIR]/*.jsonl`
 - **Gemini CLI**: `~/.gemini/tmp/[PROJECT_HASH]/chats/session-*.jsonl` (plus legacy `.json` recordings)
-- **OpenAI Codex**: `~/.codex/sessions/` and `~/.codex/archived_sessions/`
+- **OpenAI Codex**: `~/.codex/sessions/` and `~/.codex/archived_sessions/`, including sessions Codex has compressed to `.jsonl.zst`
 - **opencode**: `~/.local/share/opencode/opencode.db` (plus the legacy `storage/` JSON tree)
 - **Mistral Vibe**: `~/.vibe/logs/session/`
 - **GitHub Copilot CLI**: `~/.copilot/session-state/[SESSION_ID]/events.jsonl` (plus legacy flat JSONL files)

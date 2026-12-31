@@ -8,10 +8,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/briandowns/spinner"
 	"github.com/manifoldco/promptui"
+	"github.com/yoavf/ai-sessions-mcp/adapters"
 )
 
 // UploadRequest represents the request body for CLI upload
@@ -56,9 +58,16 @@ func uploadFile(apiURL, token, filePath, title string) error {
 		fmt.Println()
 		return fmt.Errorf("file too large")
 	}
-	fileData, err := os.ReadFile(filePath)
+	// Codex compresses older sessions; upload the text, within the same limit
+	fileData, ok, err := adapters.ReadSessionFile(filePath, maxSize)
 	if err != nil {
 		return fmt.Errorf("failed to read file: %w", err)
+	}
+	if !ok {
+		fmt.Println()
+		fmt.Println("\033[31m✗ Error:\033[0m File size exceeds the 5MB limit once uncompressed")
+		fmt.Println()
+		return fmt.Errorf("file too large")
 	}
 
 	// Show data responsibility notice
@@ -180,7 +189,7 @@ func uploadFile(apiURL, token, filePath, title string) error {
 
 // getDefaultTitle generates a default title from the file path
 func getDefaultTitle(filePath string) string {
-	filename := filepath.Base(filePath)
+	filename := strings.TrimSuffix(filepath.Base(filePath), ".zst")
 	ext := filepath.Ext(filename)
 	if ext != "" {
 		filename = filename[:len(filename)-len(ext)]

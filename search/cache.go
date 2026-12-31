@@ -151,10 +151,13 @@ func (c *Cache) indexSession(session adapters.Session, content string, truncated
 	return tx.Commit()
 }
 
-// NeedsReindex checks if a session needs to be reindexed based on file modification time
+// NeedsReindex checks if a session needs to be reindexed based on file
+// modification time. If the file was only moved, for example by being archived
+// or compressed, the new location is recorded instead.
 func (c *Cache) NeedsReindex(sessionID string, filePath string) (bool, error) {
 	var cachedMtime int64
-	err := c.db.QueryRow("SELECT file_mtime FROM sessions WHERE id = ?", sessionID).Scan(&cachedMtime)
+	var cachedPath string
+	err := c.db.QueryRow("SELECT file_mtime, file_path FROM sessions WHERE id = ?", sessionID).Scan(&cachedMtime, &cachedPath)
 
 	if err == sql.ErrNoRows {
 		return true, nil // Not indexed yet
@@ -168,7 +171,17 @@ func (c *Cache) NeedsReindex(sessionID string, filePath string) (bool, error) {
 		return false, fmt.Errorf("failed to stat file: %w", err)
 	}
 
-	return fileInfo.ModTime().Unix() > cachedMtime, nil
+	if fileInfo.ModTime().Unix() > cachedMtime {
+		return true, nil
+	}
+	if cachedPath != filePath {
+		if _, err := os.Stat(cachedPath); os.IsNotExist(err) {
+			if _, err := c.db.Exec("UPDATE sessions SET file_path = ? WHERE id = ?", filePath, sessionID); err != nil {
+				return false, fmt.Errorf("failed to update file path: %w", err)
+			}
+		}
+	}
+	return false, nil
 }
 
 // ProjectPaths returns the names under which a project's sessions may be

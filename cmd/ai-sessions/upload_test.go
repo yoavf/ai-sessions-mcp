@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 func TestGetDefaultTitle(t *testing.T) {
@@ -20,6 +22,7 @@ func TestGetDefaultTitle(t *testing.T) {
 		{"/path/to/transcript.txt", "transcript"},
 		{"file_without_extension", "file_without_extension"},
 		{"/path/session.archive.jsonl", "session.archive"},
+		{"/path/rollout-1.jsonl.zst", "rollout-1"},
 	}
 
 	for _, tc := range tests {
@@ -130,6 +133,20 @@ func TestUploadFileTooBig(t *testing.T) {
 
 	if serverCalled {
 		t.Error("server should not be called for oversized file")
+	}
+}
+
+func TestUploadFileTooBigOnceUncompressed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rollout-1.jsonl.zst")
+	encoder, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, encoder.EncodeAll(make([]byte, 6<<20), nil), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := uploadFile("http://127.0.0.1:0", "token", path, ""); err == nil || err.Error() != "file too large" {
+		t.Fatalf("expected the file to be too large, got %v", err)
 	}
 }
 

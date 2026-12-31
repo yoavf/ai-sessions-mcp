@@ -17,6 +17,7 @@ import (
 // where PROJECT_DIR is derived from the actual project path.
 type ClaudeAdapter struct {
 	homeDir string
+	scans   claudeScans
 }
 
 // NewClaudeAdapter creates a new Claude Code session adapter.
@@ -26,7 +27,10 @@ func NewClaudeAdapter() (*ClaudeAdapter, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to get home directory: %w", err)
 	}
-	return &ClaudeAdapter{homeDir: homeDir}, nil
+	return &ClaudeAdapter{
+		homeDir: homeDir,
+		scans:   claudeScans{path: filepath.Join(homeDir, ".cache", "ai-sessions", "claude-sessions.gob")},
+	}, nil
 }
 
 // Name returns the adapter name.
@@ -64,6 +68,7 @@ func projectDirName(projectPath string) string {
 // ListSessions returns all Claude Code sessions for the given project.
 // If projectPath is empty, returns sessions from ALL projects.
 func (c *ClaudeAdapter) ListSessions(projectPath string, limit int) ([]Session, error) {
+	defer c.scans.save()
 	claudeProjectsDir := filepath.Join(c.homeDir, ".claude", "projects")
 
 	// If no project path specified, list sessions from ALL projects
@@ -166,128 +171,31 @@ func (c *ClaudeAdapter) listAllSessions(claudeProjectsDir string, limit int) ([]
 	}), nil
 }
 
-// parseSessionMetadata extracts metadata from a Claude Code session file.
-// It streams the whole file to get the summary, the first user message and the
-// number of user messages. Records over maxRecordBytes are left out of these;
-// GetSession reports them as omitted messages.
+// parseSessionMetadata extracts metadata from a Claude Code session file: the
+// summary, the first user message and the number of user messages. Records over
+// maxRecordBytes are left out of these; GetSession reports them as omitted
+// messages. projectPath is used if the file does not name its project.
 func (c *ClaudeAdapter) parseSessionMetadata(filePath, projectPath string) (Session, error) {
-	file, content, stat, err := openSnapshot(filePath, 0)
+	info, stat, err := c.scans.get(filePath)
 	if err != nil {
 		return Session{}, fmt.Errorf("failed to read session file: %w", err)
 	}
-	defer file.Close()
-
-	var session Session
-	session.ID = strings.TrimSuffix(filepath.Base(filePath), ".jsonl")
-	session.Source = "claude"
-	session.ProjectPath = projectPath
-	session.FilePath = filePath
-
-	session.Timestamp = stat.ModTime()
-
-	// Fast check: does this file contain ANY user messages?
-	// We look for `"type":"user"` which appears in user message entries.
-	// This is much faster than JSON parsing and allows us to skip empty sessions early.
-	hasUserMessages, err := readerContains(content, []byte(`"type":"user"`))
-	if err != nil {
-		return Session{}, fmt.Errorf("failed to read session file: %w", err)
+	session := Session{
+		ID:               strings.TrimSuffix(filepath.Base(filePath), ".jsonl"),
+		Source:           "claude",
+		ProjectPath:      projectPath,
+		FirstMessage:     info.FirstMessage,
+		Summary:          info.Summary,
+		Timestamp:        stat.ModTime(),
+		FilePath:         filePath,
+		UserMessageCount: info.UserMessageCount,
 	}
-	if !hasUserMessages {
-		session.FirstMessage = "(Empty session)"
-		session.UserMessageCount = 0
-		return session, nil
+	if info.ProjectPath != "" {
+		session.ProjectPath = info.ProjectPath
 	}
-
-	// File has user messages - do full JSON parse to get exact count and first message
-	foundFirstMessage := false
-	userMessageCount := 0
-	projectPathFromLog := ""
-	reader := newJSONLReader(io.NewSectionReader(file, 0, stat.Size()), func(head []byte) bool {
-		if projectPathFromLog == "" {
-			return true // Any type of record can hold the project path
-		}
-		h := parseRecordHead(head, "message")
-		return h.Type == "" || h.Type == "summary" || (h.Type == "user" && !h.Sidechain)
-	})
-
-	// Read through the file to find summary and first user message
-	for {
-		record, err := reader.next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return Session{}, fmt.Errorf("error reading session file: %w", err)
-		}
-		if record.tooLarge {
-			continue
-		}
-		var msg claudeMessage
-		if err := json.Unmarshal(record.data, &msg); err != nil {
-			continue // Skip malformed lines
-		}
-
-		// Capture summary if available
-		if msg.Type == "summary" && msg.Summary != "" {
-			session.Summary = msg.Summary
-		}
-
-		if projectPathFromLog == "" && msg.CWD != "" {
-			projectPathFromLog = filepath.Clean(msg.CWD)
-		}
-
-		// Capture first user message (skip system messages and sidechain messages)
-		if msg.Type == "user" {
-			// Skip sidechain messages (like "Warmup")
-			if msg.IsSidechain {
-				continue
-			}
-
-			// Handle both old and new message formats
-			content := msg.Content
-			if msg.Message != nil {
-				content = msg.Message.Content
-			}
-
-			// Extract the text and check if it's a system message to skip
-			firstLine := extractFirstLineFromClaudeContent(content)
-			trimmed := strings.TrimSpace(firstLine)
-
-			// Skip empty messages
-			if trimmed == "" {
-				continue
-			}
-
-			// Skip caveat messages, slash commands, and other system messages
-			if strings.HasPrefix(trimmed, "Caveat:") ||
-				strings.HasPrefix(trimmed, "<command-name>") ||
-				strings.HasPrefix(trimmed, "<bash-input>") ||
-				strings.HasPrefix(trimmed, "<local-command-stdout>") ||
-				(strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]")) {
-				// Skip and continue looking for the next user message
-				continue
-			}
-
-			userMessageCount++
-
-			if !foundFirstMessage {
-				session.FirstMessage = firstLine
-				foundFirstMessage = true
-			}
-		}
-	}
-
-	// If no valid first message was found, use a placeholder
 	if session.FirstMessage == "" {
 		session.FirstMessage = "(Empty session)"
 	}
-
-	if projectPathFromLog != "" {
-		session.ProjectPath = projectPathFromLog
-	}
-
-	session.UserMessageCount = userMessageCount
-
 	return session, nil
 }
 

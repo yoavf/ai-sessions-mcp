@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -170,6 +171,45 @@ func (c *Cache) NeedsReindex(sessionID string, filePath string) (bool, error) {
 	return fileInfo.ModTime().Unix() > cachedMtime, nil
 }
 
+// ProjectPaths returns the names under which a project's sessions may be
+// recorded: the path as given, its absolute and symlink-resolved forms, and any
+// indexed path that leads to the same directory. Some sources record the
+// resolved path and others the path the user typed.
+func (c *Cache) ProjectPaths(projectPath string) ([]string, error) {
+	resolved := adapters.ResolveProjectPath(projectPath)
+	paths := []string{projectPath}
+	add := func(path string) {
+		if !slices.Contains(paths, path) {
+			paths = append(paths, path)
+		}
+	}
+	if absolute, err := filepath.Abs(projectPath); err == nil {
+		add(absolute)
+	}
+	add(resolved)
+
+	rows, err := c.db.Query("SELECT DISTINCT project_path FROM sessions")
+	if err != nil {
+		return nil, fmt.Errorf("failed to list indexed projects: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var indexed string
+		if err := rows.Scan(&indexed); err != nil {
+			return nil, fmt.Errorf("failed to read indexed project: %w", err)
+		}
+		// Some sessions have no usable path; those must not resolve to the
+		// directory this server happens to run in.
+		if filepath.IsAbs(indexed) && adapters.ResolveProjectPath(indexed) == resolved {
+			add(indexed)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to list indexed projects: %w", err)
+	}
+	return paths, nil
+}
+
 // SearchResult represents a search result with score and matching snippet
 type SearchResult struct {
 	Session adapters.Session
@@ -223,8 +263,14 @@ func (c *Cache) Search(query string, source string, projectPath string, limit in
 		args = append(args, source)
 	}
 	if projectPath != "" {
-		sqlQuery += " AND s.project_path = ?"
-		args = append(args, projectPath)
+		paths, err := c.ProjectPaths(projectPath)
+		if err != nil {
+			return nil, err
+		}
+		sqlQuery += " AND s.project_path IN (?" + strings.Repeat(", ?", len(paths)-1) + ")"
+		for _, path := range paths {
+			args = append(args, path)
+		}
 	}
 
 	rows, err := c.db.Query(sqlQuery, args...)

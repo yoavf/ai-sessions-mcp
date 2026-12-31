@@ -140,7 +140,7 @@ func TestCodexPagesCoverTheSession(t *testing.T) {
 	if !reflect.DeepEqual(all, paged) {
 		t.Error("pages do not add up to the whole session")
 	}
-	if len(adapter.scans) != 0 {
+	if len(adapter.scans.files) != 0 {
 		t.Error("GetSession read a whole rollout to find the session ID")
 	}
 }

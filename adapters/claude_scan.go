@@ -1,42 +1,18 @@
 package adapters
 
 import (
+	"context"
 	"crypto/sha256"
-	"encoding/gob"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
-	"sync/atomic"
 )
 
-// Claude sessions add up to gigabytes, but few of them change between two
-// listings. claudeScans remembers what each file contained, so that listing
-// again reads only what is new. It is also saved to disk, because every client
-// starts its own server and the command line tool runs once per listing.
-type claudeScans struct {
-	// path is where scans are saved. Empty keeps them in memory only.
-	path string
-
-	load    sync.Once
-	mu      sync.Mutex // guards files
-	files   map[string]*claudeFile
-	changed atomic.Bool
-	saving  sync.Mutex
-}
-
-// claudeFile holds the last scan of one session file.
-type claudeFile struct {
-	// mu is held while scanning, so overlapping requests share one pass over
-	// a file without waiting for each other's other files.
-	mu   sync.Mutex
-	scan atomic.Pointer[claudeScan]
-}
+// claudeScans remembers what each Claude session file contained.
+type claudeScans = scanCache[claudeScan]
 
 // claudeScan is the metadata found in a session file. It is never modified once
 // stored. Increase claudeScansVersion when its fields or their meaning change.
@@ -64,20 +40,18 @@ type claudeInfo struct {
 
 const claudeScansVersion = 1
 
-// savedClaudeScans is the file format. It is gob rather than JSON because a
-// shortened first message can end in the middle of a character, which JSON
-// would change.
-type savedClaudeScans struct {
-	Version int
-	Scans   map[string]claudeScan
-}
+func (claudeScan) version() int { return claudeScansVersion }
 
-// get returns the metadata of a session file and the file's modification time,
-// reading only what was added since the previous scan.
-func (c *claudeScans) get(filePath string) (claudeInfo, os.FileInfo, error) {
-	entry := c.file(filePath)
-	entry.mu.Lock()
-	defer entry.mu.Unlock()
+type savedClaudeScans = savedScans[claudeScan]
+
+// scanSession returns the metadata of a session file and the file's modification
+// time, reading only what was added since the previous scan.
+func (c *ClaudeAdapter) scanSession(filePath string) (claudeInfo, os.FileInfo, error) {
+	entry := c.scans.file(filePath)
+	if err := entry.lock(context.Background()); err != nil {
+		return claudeInfo{}, nil, err
+	}
+	defer entry.unlock()
 
 	previous := entry.scan.Load()
 	if previous != nil {
@@ -100,22 +74,8 @@ func (c *claudeScans) get(filePath string) (claudeInfo, os.FileInfo, error) {
 	if err != nil {
 		return claudeInfo{}, nil, err
 	}
-	entry.scan.Store(next)
-	c.changed.Store(true)
+	c.scans.store(entry, next)
 	return next.Latest, stat, nil
-}
-
-// file returns the entry for a session file, creating it if needed.
-func (c *claudeScans) file(filePath string) *claudeFile {
-	c.load.Do(c.read)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	entry := c.files[filePath]
-	if entry == nil {
-		entry = &claudeFile{}
-		c.files[filePath] = entry
-	}
-	return entry
 }
 
 // scanClaudeFile reads a session file up to the size in stat, continuing from
@@ -177,19 +137,6 @@ func scanClaudeFile(file *os.File, stat os.FileInfo, previous *claudeScan) (*cla
 	return next, err
 }
 
-// prefixHash identifies the first size bytes of a file by their start and end.
-// Any edit that changes the length moves the end, so it is noticed too.
-func prefixHash(file *os.File, size int64) ([sha256.Size]byte, error) {
-	const sample = 4 << 10
-	hash := sha256.New()
-	head := io.NewSectionReader(file, 0, min(size, sample))
-	tail := io.NewSectionReader(file, max(0, size-sample), min(size, sample))
-	if _, err := io.Copy(hash, io.MultiReader(head, tail)); err != nil {
-		return [sha256.Size]byte{}, err
-	}
-	return [sha256.Size]byte(hash.Sum(nil)), nil
-}
-
 // applyRecord updates session information from one transcript record.
 func (info *claudeInfo) applyRecord(record jsonlRecord) {
 	if record.tooLarge {
@@ -235,75 +182,4 @@ func (info *claudeInfo) applyRecord(record jsonlRecord) {
 		// Cloned so the remembered line does not keep the whole message alive.
 		info.FirstMessage = strings.Clone(firstLine)
 	}
-}
-
-// read loads the saved scans. Without them, or if they cannot be used, every
-// file is simply read again.
-func (c *claudeScans) read() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.files = make(map[string]*claudeFile)
-	if c.path == "" {
-		return
-	}
-	file, err := os.Open(c.path)
-	if err != nil {
-		return
-	}
-	defer file.Close()
-	var saved savedClaudeScans
-	if err := gob.NewDecoder(file).Decode(&saved); err != nil || saved.Version != claudeScansVersion {
-		return
-	}
-	for path, scan := range saved.Scans {
-		entry := &claudeFile{}
-		entry.scan.Store(&scan)
-		c.files[path] = entry
-	}
-}
-
-// save writes the scans to disk if any changed since the last time. Several
-// processes may do this at once. The last one wins, which is safe because each
-// scan is checked against its file before it is used.
-func (c *claudeScans) save() {
-	if c.path == "" {
-		return
-	}
-	c.saving.Lock()
-	defer c.saving.Unlock()
-	if !c.changed.Swap(false) {
-		return
-	}
-	if err := c.write(); err != nil {
-		log.Printf("Warning: could not save Claude session metadata: %v", err)
-	}
-}
-
-func (c *claudeScans) write() error {
-	saved := savedClaudeScans{Version: claudeScansVersion, Scans: make(map[string]claudeScan)}
-	c.mu.Lock()
-	for path, entry := range c.files {
-		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-			delete(c.files, path)
-		} else if scan := entry.scan.Load(); scan != nil {
-			saved.Scans[path] = *scan
-		}
-	}
-	c.mu.Unlock()
-
-	dir := filepath.Dir(c.path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	// Only the user can read a file made by CreateTemp. Renaming it into place
-	// means that no process ever sees a half-written file.
-	file, err := os.CreateTemp(dir, filepath.Base(c.path)+".*.tmp")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name())
-	if err := errors.Join(gob.NewEncoder(file).Encode(saved), file.Close()); err != nil {
-		return fmt.Errorf("failed to write %s: %w", file.Name(), err)
-	}
-	return os.Rename(file.Name(), c.path)
 }

@@ -447,6 +447,27 @@ func TestIndexSessionsStopsWhenCancelled(t *testing.T) {
 	}
 }
 
+// slowLister lists until the request is cancelled.
+type slowLister struct{ *visitingAdapter }
+
+func (s slowLister) ListSessionsContext(ctx context.Context, _ string, _ int) ([]adapters.Session, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestIndexSessionsStopsWhenCancelledWhileListing(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	adapter := slowLister{newVisitingAdapter(t, adapters.Message{Content: "text"})}
+	err := indexSessions(ctx, map[string]adapters.SessionAdapter{"stub": adapter}, newTestCache(t), "", "/project")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("error = %v, want context.DeadlineExceeded", err)
+	}
+	if got := adapter.visited.Load(); got != 0 {
+		t.Errorf("read %d messages after the request was cancelled", got)
+	}
+}
+
 type cancellingAdapter struct {
 	*visitingAdapter
 	cancel context.CancelFunc

@@ -3,6 +3,7 @@ package adapters
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,6 +38,25 @@ var errStopVisit = errors.New("stop visiting messages")
 // stops the read and is passed back to the caller.
 type MessageVisitor interface {
 	VisitMessages(session Session, visit func(Message) error) error
+}
+
+// ContextLister is implemented by adapters whose listing can take long. It
+// stops soon after the request is cancelled and returns the context's error.
+type ContextLister interface {
+	ListSessionsContext(ctx context.Context, projectPath string, limit int) ([]Session, error)
+}
+
+// contextReader fails once the context is cancelled.
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
 }
 
 // jsonlReader reads JSONL records of any length using a bounded buffer.
@@ -140,74 +160,6 @@ func openSnapshot(path string, offset int64) (*os.File, io.Reader, os.FileInfo, 
 		return nil, nil, nil, err
 	}
 	return file, io.NewSectionReader(file, offset, max(0, stat.Size()-offset)), stat, nil
-}
-
-// recordHead holds what can be learned from the start of a JSONL record. A
-// field is empty when it is absent or lies beyond the inspected bytes.
-type recordHead struct {
-	Type       string
-	Timestamp  string
-	Sidechain  bool
-	NestedType string
-	NestedRole string
-}
-
-// parseRecordHead reads the leading fields of a record that may be cut short.
-// nested names the object field that holds the message.
-func parseRecordHead(head []byte, nested string) recordHead {
-	var h recordHead
-	dec := json.NewDecoder(bytes.NewReader(head))
-	_ = visitObject(dec, func(key string) error {
-		switch key {
-		case "type":
-			return dec.Decode(&h.Type)
-		case "timestamp":
-			return dec.Decode(&h.Timestamp)
-		case "isSidechain":
-			return dec.Decode(&h.Sidechain)
-		case nested:
-			return visitObject(dec, func(key string) error {
-				switch key {
-				case "type":
-					return dec.Decode(&h.NestedType)
-				case "role":
-					return dec.Decode(&h.NestedRole)
-				}
-				return skipValue(dec)
-			})
-		}
-		return skipValue(dec)
-	})
-	return h
-}
-
-// visitObject calls field for each key of the next JSON object. The callback
-// must consume the value.
-func visitObject(dec *json.Decoder, field func(key string) error) error {
-	token, err := dec.Token()
-	if err != nil {
-		return err
-	}
-	if token != json.Delim('{') {
-		return fmt.Errorf("expected a JSON object, got %v", token)
-	}
-	for dec.More() {
-		token, err := dec.Token()
-		if err != nil {
-			return err
-		}
-		key, _ := token.(string)
-		if err := field(key); err != nil {
-			return err
-		}
-	}
-	_, err = dec.Token()
-	return err
-}
-
-func skipValue(dec *json.Decoder) error {
-	var skipped json.RawMessage
-	return dec.Decode(&skipped)
 }
 
 // collectPage gathers one page of messages and stops reading once it is full.

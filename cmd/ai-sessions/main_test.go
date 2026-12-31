@@ -3,12 +3,15 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -241,7 +244,7 @@ func TestIndexSessionsIndexesAndSkipsUpToDateSessions(t *testing.T) {
 
 	adaptersMap := map[string]adapters.SessionAdapter{"stub": adapter}
 
-	if err := indexSessions(adaptersMap, cache, "", ""); err != nil {
+	if err := indexSessions(context.Background(), adaptersMap, cache, "", ""); err != nil {
 		t.Fatalf("indexSessions returned error: %v", err)
 	}
 
@@ -260,7 +263,7 @@ func TestIndexSessionsIndexesAndSkipsUpToDateSessions(t *testing.T) {
 		t.Fatalf("expected search result for sess-1, got %s", results[0].Session.ID)
 	}
 
-	if err := indexSessions(adaptersMap, cache, "", ""); err != nil {
+	if err := indexSessions(context.Background(), adaptersMap, cache, "", ""); err != nil {
 		t.Fatalf("indexSessions (second run) returned error: %v", err)
 	}
 	if got := adapter.getCalls["sess-1"]; got != 1 {
@@ -272,7 +275,7 @@ func TestIndexSessionsIndexesAndSkipsUpToDateSessions(t *testing.T) {
 		t.Fatalf("failed to update file mtime: %v", err)
 	}
 
-	if err := indexSessions(adaptersMap, cache, "", ""); err != nil {
+	if err := indexSessions(context.Background(), adaptersMap, cache, "", ""); err != nil {
 		t.Fatalf("indexSessions (after mtime change) returned error: %v", err)
 	}
 	if got := adapter.getCalls["sess-1"]; got != 2 {
@@ -286,7 +289,7 @@ func TestIndexSessionsSkipsUnknownSource(t *testing.T) {
 	adapter := newStubAdapter(nil, nil)
 	adaptersMap := map[string]adapters.SessionAdapter{"stub": adapter}
 
-	if err := indexSessions(adaptersMap, cache, "other", ""); err != nil {
+	if err := indexSessions(context.Background(), adaptersMap, cache, "other", ""); err != nil {
 		t.Fatalf("indexSessions returned error: %v", err)
 	}
 
@@ -296,4 +299,160 @@ func TestIndexSessionsSkipsUnknownSource(t *testing.T) {
 	if len(adapter.getCalls) != 0 {
 		t.Fatalf("expected GetSession not to be called, got %d calls", len(adapter.getCalls))
 	}
+}
+
+// visitingAdapter streams messages, and records how many calls overlap.
+type visitingAdapter struct {
+	*stubAdapter
+	running, maxRunning atomic.Int32
+	visited             atomic.Int32
+}
+
+func (v *visitingAdapter) ListSessions(projectPath string, limit int) ([]adapters.Session, error) {
+	running := v.running.Add(1)
+	defer v.running.Add(-1)
+	if running > v.maxRunning.Load() {
+		v.maxRunning.Store(running)
+	}
+	time.Sleep(5 * time.Millisecond)
+	return v.sessions, nil
+}
+
+func (v *visitingAdapter) VisitMessages(session adapters.Session, visit func(adapters.Message) error) error {
+	for _, message := range v.messages[session.ID] {
+		v.visited.Add(1)
+		if err := visit(message); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func newVisitingAdapter(t *testing.T, messages ...adapters.Message) *visitingAdapter {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(path, []byte("dummy"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	session := adapters.Session{ID: "s", Source: "stub", FirstMessage: "first", Summary: "summary", Timestamp: time.Now(), FilePath: path}
+	return &visitingAdapter{stubAdapter: newStubAdapter([]adapters.Session{session}, map[string][]adapters.Message{"s": messages})}
+}
+
+func TestSessionContentIsLimited(t *testing.T) {
+	defer func(limit int) { maxIndexedBytes = limit }(maxIndexedBytes)
+
+	adapter := newVisitingAdapter(t,
+		adapters.Message{Content: "alpha"}, adapters.Message{}, adapters.Message{Content: "bêta"}, adapters.Message{Content: "gamma"})
+	session := adapter.sessions[0]
+	full := "first summary alpha bêta gamma"
+
+	for _, tc := range []struct {
+		limit   int
+		want    string
+		partial bool
+	}{
+		{1 << 20, full, false},
+		{len(full), full, false},
+		{len(full) - 1, "first summary alpha bêta gamm", true},
+		{len("first summary alpha b") + 1, "first summary alpha b", true}, // Would split a character
+		{3, "fir", true},
+	} {
+		maxIndexedBytes = tc.limit
+		content, partial, err := sessionContent(context.Background(), adapter, session)
+		if err != nil || content != tc.want || partial != tc.partial {
+			t.Errorf("limit %d: got %q, %v, %v; want %q, %v", tc.limit, content, partial, err, tc.want, tc.partial)
+		}
+	}
+
+	// Adapters that cannot stream give the same text.
+	maxIndexedBytes = 1 << 20
+	if content, partial, err := sessionContent(context.Background(), adapter.stubAdapter, session); err != nil || partial || content != full {
+		t.Errorf("without streaming: got %q, %v, %v", content, partial, err)
+	}
+}
+
+func TestSearchReportsPartiallyIndexedSession(t *testing.T) {
+	adapter := newVisitingAdapter(t,
+		adapters.Message{Content: "[message omitted because of size]", Truncated: true}, adapters.Message{Content: "needle"})
+	cache := newTestCache(t)
+
+	ctx := context.Background()
+	server := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+	addSearchSessionsTool(server, map[string]adapters.SessionAdapter{"stub": adapter}, cache)
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	if _, err := server.Connect(ctx, serverTransport, nil); err != nil {
+		t.Fatal(err)
+	}
+	client, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	search := func(query string) string {
+		t.Helper()
+		result, err := client.CallTool(ctx, &mcp.CallToolParams{Name: "search_sessions", Arguments: map[string]any{"query": query}})
+		if err != nil || result.IsError {
+			t.Fatalf("search failed: %+v, %v", result, err)
+		}
+		return result.Content[0].(*mcp.TextContent).Text
+	}
+	if text := search("needle"); !strings.Contains(text, `"partially_indexed": "This session is too large`) {
+		t.Errorf("result does not say that the index is partial: %s", text)
+	}
+	if text := search("omitted"); !strings.Contains(text, `"count": 0`) {
+		t.Errorf("the notice itself was indexed: %s", text)
+	}
+}
+
+func TestIndexSessionsRunsOneAtATime(t *testing.T) {
+	adapter := newVisitingAdapter(t, adapters.Message{Content: "text"})
+	cache := newTestCache(t)
+	adaptersMap := map[string]adapters.SessionAdapter{"stub": adapter}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := indexSessions(context.Background(), adaptersMap, cache, "", ""); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := adapter.maxRunning.Load(); got != 1 {
+		t.Errorf("%d index runs overlapped, want 1", got)
+	}
+	if got := adapter.visited.Load(); got != 1 {
+		t.Errorf("session was read %d times, want 1", got)
+	}
+}
+
+func TestIndexSessionsStopsWhenCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	messages := make([]adapters.Message, 100)
+	adapter := newVisitingAdapter(t, messages...)
+	cancelling := &cancellingAdapter{visitingAdapter: adapter, cancel: cancel}
+	err := indexSessions(ctx, map[string]adapters.SessionAdapter{"stub": cancelling}, newTestCache(t), "", "")
+	if got := adapter.visited.Load(); got > 1 {
+		t.Errorf("read %d messages after the request was cancelled (err %v)", got, err)
+	}
+
+	// A cancelled request does not wait for a run in progress.
+	indexing <- struct{}{}
+	defer func() { <-indexing }()
+	if err := indexSessions(ctx, nil, nil, "", ""); !errors.Is(err, context.Canceled) {
+		t.Errorf("error = %v, want context.Canceled", err)
+	}
+}
+
+type cancellingAdapter struct {
+	*visitingAdapter
+	cancel context.CancelFunc
+}
+
+func (c *cancellingAdapter) VisitMessages(session adapters.Session, visit func(adapters.Message) error) error {
+	c.cancel()
+	return c.visitingAdapter.VisitMessages(session, visit)
 }

@@ -1,6 +1,7 @@
 package search
 
 import (
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -138,5 +139,62 @@ func TestCacheIndexSearchAndNeedsReindex(t *testing.T) {
 	}
 	if !needs {
 		t.Fatal("expected NeedsReindex to return true after file mtime change")
+	}
+}
+
+func TestCountTermsMatchesTokenize(t *testing.T) {
+	for _, text := range []string{
+		"", "a", "Hello, HELLO! numbers123 stay; x y z.", "ΑΒΓ İstanbul naïve ÀÉ é 日本語 x日", "bad\xffutf8 \xf0 end", "trailing",
+	} {
+		tokens := Tokenize(text)
+		freqs, total := countTerms(text)
+		if total != len(tokens) || !maps.Equal(freqs, TermFrequency(tokens)) {
+			t.Errorf("countTerms(%q) = %v, %d; tokens are %q", text, freqs, total, tokens)
+		}
+	}
+}
+
+func TestCacheUpgradesOlderDatabaseAndMarksPartialSessions(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "cache.db")
+	filePath := filepath.Join(dir, "session.jsonl")
+	if err := os.WriteFile(filePath, []byte("test"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// A database as created by version 1.7.0, with one indexed session.
+	cache, err := NewCache(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := adapters.Session{ID: "old", Source: "codex", Timestamp: time.Now(), FilePath: filePath}
+	if err := cache.IndexSession(session, "keyword from before"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cache.db.Exec("ALTER TABLE sessions DROP COLUMN content_truncated"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cache, err = NewCache(dbPath)
+	if err != nil {
+		t.Fatalf("failed to open older database: %v", err)
+	}
+	defer cache.Close()
+	session.ID = "large"
+	if err := cache.IndexPartialSession(session, "keyword from now"); err != nil {
+		t.Fatal(err)
+	}
+
+	results, err := cache.Search("keyword", "", "", 0)
+	if err != nil || len(results) != 2 {
+		t.Fatalf("unexpected results: %+v, %v", results, err)
+	}
+	for _, result := range results {
+		if want := result.Session.ID == "large"; result.Partial != want {
+			t.Errorf("session %q: Partial = %v, want %v", result.Session.ID, result.Partial, want)
+		}
 	}
 }

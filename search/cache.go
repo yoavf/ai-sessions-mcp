@@ -50,8 +50,33 @@ func NewCache(dbPath string) (*Cache, error) {
 		db.Close()
 		return nil, fmt.Errorf("failed to initialize schema: %w", err)
 	}
+	if err := addTruncatedColumn(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to update schema: %w", err)
+	}
 
 	return &Cache{db: db}, nil
+}
+
+// addTruncatedColumn upgrades a database created before content_truncated.
+func addTruncatedColumn(db *sql.DB) error {
+	hasColumn := func() (bool, error) {
+		var count int
+		err := db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = 'content_truncated'").Scan(&count)
+		return count > 0, err
+	}
+	if exists, err := hasColumn(); err != nil || exists {
+		return err
+	}
+	_, alterErr := db.Exec("ALTER TABLE sessions ADD COLUMN content_truncated INTEGER NOT NULL DEFAULT 0")
+	if alterErr == nil {
+		return nil
+	}
+	// Another server process may have added it at the same moment.
+	if exists, err := hasColumn(); err == nil && exists {
+		return nil
+	}
+	return alterErr
 }
 
 // Close closes the database connection
@@ -61,6 +86,16 @@ func (c *Cache) Close() error {
 
 // IndexSession indexes a session for searching
 func (c *Cache) IndexSession(session adapters.Session, content string) error {
+	return c.indexSession(session, content, false)
+}
+
+// IndexPartialSession indexes a session whose content had to be cut short.
+// Search results for it say so.
+func (c *Cache) IndexPartialSession(session adapters.Session, content string) error {
+	return c.indexSession(session, content, true)
+}
+
+func (c *Cache) indexSession(session adapters.Session, content string, truncated bool) error {
 	tx, err := c.db.Begin()
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
@@ -68,9 +103,7 @@ func (c *Cache) IndexSession(session adapters.Session, content string) error {
 	defer tx.Rollback()
 
 	// Tokenize content
-	tokens := Tokenize(content)
-	termFreqs := TermFrequency(tokens)
-	docLength := len(tokens)
+	termFreqs, docLength := countTerms(content)
 
 	// Get file modification time
 	fileInfo, err := os.Stat(session.FilePath)
@@ -81,11 +114,11 @@ func (c *Cache) IndexSession(session adapters.Session, content string) error {
 	// Insert or update session metadata with content
 	_, err = tx.Exec(`
 		INSERT OR REPLACE INTO sessions
-		(id, source, project_path, file_path, first_message, summary, timestamp, last_indexed, file_mtime, doc_length, content)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		(id, source, project_path, file_path, first_message, summary, timestamp, last_indexed, file_mtime, doc_length, content, content_truncated)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, session.ID, session.Source, session.ProjectPath, session.FilePath,
 		session.FirstMessage, session.Summary, session.Timestamp.Unix(),
-		time.Now().Unix(), fileInfo.ModTime().Unix(), docLength, content)
+		time.Now().Unix(), fileInfo.ModTime().Unix(), docLength, content, truncated)
 
 	if err != nil {
 		return fmt.Errorf("failed to insert session: %w", err)
@@ -142,6 +175,7 @@ type SearchResult struct {
 	Session adapters.Session
 	Score   float64
 	Snippet string // Contextual snippet showing where the match occurred
+	Partial bool   // Only part of the session was indexed
 }
 
 // Search performs BM25-ranked search across indexed sessions
@@ -168,7 +202,7 @@ func (c *Cache) Search(query string, source string, projectPath string, limit in
 	// Build SQL query with filters - include content for snippet extraction
 	sqlQuery := `
 		SELECT DISTINCT s.id, s.source, s.project_path, s.file_path,
-		       s.first_message, s.summary, s.timestamp, s.doc_length, s.content
+		       s.first_message, s.summary, s.timestamp, s.doc_length, s.content, s.content_truncated
 		FROM sessions s
 		JOIN term_index ti ON s.id = ti.session_id
 		WHERE ti.term IN (`
@@ -206,10 +240,11 @@ func (c *Cache) Search(query string, source string, projectPath string, limit in
 		var timestampUnix int64
 		var docLength int
 		var content string
+		var partial bool
 
 		err := rows.Scan(&session.ID, &session.Source, &session.ProjectPath,
 			&session.FilePath, &session.FirstMessage, &session.Summary,
-			&timestampUnix, &docLength, &content)
+			&timestampUnix, &docLength, &content, &partial)
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan row: %w", err)
 		}
@@ -232,6 +267,7 @@ func (c *Cache) Search(query string, source string, projectPath string, limit in
 			Session: session,
 			Score:   score,
 			Snippet: snippet,
+			Partial: partial,
 		})
 	}
 

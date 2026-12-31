@@ -44,19 +44,21 @@ func (e *AuthError) Error() string {
 
 // uploadFile uploads a transcript file to the AI Sessions API
 func uploadFile(apiURL, token, filePath, title string) error {
-	// Read the file
-	fileData, err := os.ReadFile(filePath)
+	// Check file size before reading (5MB limit)
+	const maxSize = 5 * 1024 * 1024 // 5MB
+	stat, err := os.Stat(filePath)
 	if err != nil {
 		return fmt.Errorf("failed to read file: %w", err)
 	}
-
-	// Check file size (5MB limit)
-	const maxSize = 5 * 1024 * 1024 // 5MB
-	if len(fileData) > maxSize {
+	if stat.Size() > maxSize {
 		fmt.Println()
-		fmt.Printf("\033[31m✗ Error:\033[0m File size (%.2f MB) exceeds the 5MB limit\n", float64(len(fileData))/1024/1024)
+		fmt.Printf("\033[31m✗ Error:\033[0m File size (%.2f MB) exceeds the 5MB limit\n", float64(stat.Size())/1024/1024)
 		fmt.Println()
 		return fmt.Errorf("file too large")
+	}
+	fileData, err := os.ReadFile(filePath)
+	if err != nil {
+		return fmt.Errorf("failed to read file: %w", err)
 	}
 
 	// Show data responsibility notice

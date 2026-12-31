@@ -324,21 +324,8 @@ func indexSessions(ctx context.Context, adaptersMap map[string]adapters.SessionA
 				continue
 			}
 
-			// Get session content for indexing
-			content, partial, err := sessionContent(ctx, adapter, session)
-			if err != nil {
-				log.Printf("Error getting session %s: %v", session.ID, err)
-				continue
-			}
-
-			// Index the session
-			index := cache.IndexSession
-			if partial {
-				index = cache.IndexPartialSession
-			}
-			if err := index(session, content); err != nil {
+			if err := indexSession(ctx, adapter, cache, session); err != nil {
 				log.Printf("Error indexing session %s: %v", session.ID, err)
-				continue
 			}
 		}
 	}
@@ -381,58 +368,111 @@ func listProjectSessions(ctx context.Context, adapter adapters.SessionAdapter, p
 	return sessions
 }
 
-var errIndexFull = errors.New("index content limit reached")
-
-// sessionContent combines the text of a session for indexing, up to
-// maxIndexedBytes. It reports true if some of the text was left out.
-func sessionContent(ctx context.Context, adapter adapters.SessionAdapter, session adapters.Session) (string, bool, error) {
-	var content strings.Builder
-	partial := false
-	add := func(text string) error {
-		if text == "" {
-			return nil
-		}
-		if content.Len() > 0 {
-			content.WriteByte(' ')
-		}
-		if room := max(0, maxIndexedBytes-content.Len()); len(text) > room {
-			content.WriteString(strings.ToValidUTF8(text[:room], ""))
-			partial = true
-			return errIndexFull
-		}
-		content.WriteString(text)
-		return nil
-	}
-	visit := func(message adapters.Message) error {
-		if err := ctx.Err(); err != nil {
+// indexSession updates the index of one session, reading only the messages that
+// were added since the last time if possible.
+func indexSession(ctx context.Context, adapter adapters.SessionAdapter, cache *search.Cache, session adapters.Session) error {
+	if resumer, ok := adapter.(adapters.MessageResumer); ok {
+		previous, ok, err := cache.Indexed(session)
+		if err != nil {
 			return err
 		}
-		if message.Truncated {
-			partial = true // The notice is not part of the session
-			return nil
+		if ok {
+			text, err := extendedText(ctx, resumer, session, previous)
+			if err == nil {
+				return cache.ExtendText(session, previous, text)
+			}
+			if !errors.Is(err, adapters.ErrCannotResume) {
+				return err
+			}
 		}
-		return add(message.Content)
 	}
 
-	err := add(session.FirstMessage)
+	text, err := sessionText(ctx, adapter, session)
+	if err != nil {
+		return err
+	}
+	return cache.IndexText(session, text)
+}
+
+var errIndexFull = errors.New("index content limit reached")
+
+// textCollector combines the text of a session for indexing, up to
+// maxIndexedBytes.
+type textCollector struct {
+	ctx     context.Context
+	content strings.Builder
+	partial bool // some of the text was left out
+	full    bool
+}
+
+func (c *textCollector) add(text string) error {
+	if c.full {
+		return errIndexFull
+	}
+	if text == "" {
+		return nil
+	}
+	if c.content.Len() > 0 {
+		c.content.WriteByte(' ')
+	}
+	if room := max(0, maxIndexedBytes-c.content.Len()); len(text) > room {
+		c.content.WriteString(strings.ToValidUTF8(text[:room], ""))
+		c.partial, c.full = true, true
+		return errIndexFull
+	}
+	c.content.WriteString(text)
+	return nil
+}
+
+func (c *textCollector) visit(message adapters.Message) error {
+	if err := c.ctx.Err(); err != nil {
+		return err
+	}
+	if message.Truncated {
+		c.partial = true // The notice is not part of the session
+		return nil
+	}
+	return c.add(message.Content)
+}
+
+// result returns the text once reading has ended with err.
+func (c *textCollector) result(mark adapters.ReadMark, err error) (search.IndexedText, error) {
+	if err != nil && !errors.Is(err, errIndexFull) {
+		return search.IndexedText{}, err
+	}
+	return search.IndexedText{Content: c.content.String(), Partial: c.partial, Full: c.full, Mark: mark}, nil
+}
+
+// sessionText reads the text of a whole session.
+func sessionText(ctx context.Context, adapter adapters.SessionAdapter, session adapters.Session) (search.IndexedText, error) {
+	text := &textCollector{ctx: ctx}
+	var mark adapters.ReadMark
+	err := text.add(session.FirstMessage)
 	if err == nil {
-		err = add(session.Summary)
+		err = text.add(session.Summary)
 	}
 	if err == nil {
-		if visitor, ok := adapter.(adapters.MessageVisitor); ok {
-			err = visitor.VisitMessages(session, visit)
+		if resumer, ok := adapter.(adapters.MessageResumer); ok {
+			mark, err = resumer.VisitMessagesFrom(session, nil, text.visit)
+		} else if visitor, ok := adapter.(adapters.MessageVisitor); ok {
+			err = visitor.VisitMessages(session, text.visit)
 		} else {
 			var messages []adapters.Message
 			messages, err = adapter.GetSession(session.ID, 0, 100000)
 			for i := 0; err == nil && i < len(messages); i++ {
-				err = visit(messages[i])
+				err = text.visit(messages[i])
 			}
 		}
 	}
-	if err != nil && !errors.Is(err, errIndexFull) {
-		return "", false, err
-	}
-	return content.String(), partial, nil
+	return text.result(mark, err)
+}
+
+// extendedText adds the messages that follow the indexed text of a session.
+func extendedText(ctx context.Context, resumer adapters.MessageResumer, session adapters.Session, previous search.IndexedText) (search.IndexedText, error) {
+	text := &textCollector{ctx: ctx, partial: previous.Partial, full: previous.Full}
+	text.content.WriteString(previous.Content)
+	mark, err := resumer.VisitMessagesFrom(session, previous.Mark, text.visit)
+	return text.result(mark, err)
 }
 
 // Tool 4: get_session

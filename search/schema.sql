@@ -11,7 +11,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     file_mtime INTEGER NOT NULL,  -- Track file modification time
     doc_length INTEGER DEFAULT 0,  -- Total tokens for BM25
     content TEXT,                   -- Session content for snippet extraction
-    content_truncated INTEGER NOT NULL DEFAULT 0  -- 1 if content is not the full session
+    content_truncated INTEGER NOT NULL DEFAULT 0,  -- 1 if content is not the full session
+    content_full INTEGER NOT NULL DEFAULT 0,  -- 1 if the size limit was reached, so nothing can be added
+    read_mark BLOB  -- Where to continue reading the session, NULL to start over
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_source ON sessions(source);

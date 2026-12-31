@@ -2,9 +2,7 @@ package adapters
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -319,34 +317,44 @@ func (c *ClaudeAdapter) VisitMessages(session Session, visit func(Message) error
 	return c.visitTranscript(session.FilePath, visit)
 }
 
+// VisitMessagesFrom implements MessageResumer.
+func (c *ClaudeAdapter) VisitMessagesFrom(session Session, mark ReadMark, visit func(Message) error) (ReadMark, error) {
+	return c.visitTranscriptFrom(session.FilePath, mark, visit)
+}
+
 // visitTranscript reads the messages of a Claude Code session file one at a time.
 func (c *ClaudeAdapter) visitTranscript(filePath string, visit func(Message) error) error {
-	file, content, _, err := openSnapshot(filePath, 0)
+	_, err := c.visitTranscriptFrom(filePath, nil, visit)
+	return err
+}
+
+func (c *ClaudeAdapter) visitTranscriptFrom(filePath string, mark ReadMark, visit func(Message) error) (ReadMark, error) {
+	var from fileMark
+	if len(mark) > 0 && json.Unmarshal(mark, &from) != nil {
+		return nil, ErrCannotResume
+	}
+	file, content, stat, err := openSnapshot(filePath, from.Offset)
 	if err != nil {
-		return fmt.Errorf("failed to open session file: %w", err)
+		return nil, fmt.Errorf("failed to open session file: %w", err)
 	}
 	defer file.Close()
+	if from.Offset > 0 && !from.matches(file, stat) {
+		return nil, ErrCannotResume
+	}
 
 	reader := newJSONLReader(content, func(head []byte) bool {
 		h := parseRecordHead(head, "message")
 		return !h.Sidechain && (h.Type == "" || h.Type == "user" || h.Type == "assistant")
 	})
-	for {
-		record, err := reader.next()
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("error reading session file: %w", err)
-		}
-		message, ok := parseClaudeMessage(record)
-		if !ok {
-			continue
-		}
-		if err := visit(message); err != nil {
-			return err
-		}
+	resumable, err := visitRecords(reader, parseClaudeMessage, visit)
+	if !resumable {
+		return nil, err
 	}
+	next, markErr := newFileMark(file, from.Offset+reader.offset)
+	if markErr != nil {
+		return nil, err
+	}
+	return encodeMark(next), err
 }
 
 // parseClaudeMessage converts a transcript record, reporting false if it is not

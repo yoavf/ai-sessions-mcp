@@ -1,10 +1,13 @@
 package adapters
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestClaudeAdapterParsesCurrentNestedMessageFormat(t *testing.T) {
@@ -109,5 +112,79 @@ func TestClaudeListsSessionsWithLongLines(t *testing.T) {
 			sessions, err = adapter.SearchSessions("", "needle", 0)
 			check("SearchSessions", sessions, err)
 		})
+	}
+}
+
+func TestNewestSessionsReadsOnlyWhatTheLimitNeeds(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	files := []string{filepath.Join(dir, "missing")}
+	for name, age := range map[string]time.Duration{"a": 3, "b": 0, "broken": 1, "c": 2, "d": 4} {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		modTime := now.Add(-age * time.Hour)
+		if err := os.Chtimes(path, modTime, modTime); err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, path)
+	}
+
+	tests := []struct {
+		limit        int
+		want, parsed []string
+	}{
+		{0, []string{"b", "c", "a", "d"}, []string{"b", "broken", "c", "a", "d"}},
+		{1, []string{"b"}, []string{"b"}},
+		{2, []string{"b", "c"}, []string{"b", "broken", "c"}}, // A broken file does not use up the limit
+		{9, []string{"b", "c", "a", "d"}, []string{"b", "broken", "c", "a", "d"}},
+	}
+	for _, tc := range tests {
+		var got, parsed []string
+		for _, session := range newestSessions(files, tc.limit, func(path string) (Session, error) {
+			name := filepath.Base(path)
+			parsed = append(parsed, name)
+			if name == "broken" {
+				return Session{}, errors.New("broken")
+			}
+			stat, err := os.Stat(path)
+			if err != nil {
+				return Session{}, err
+			}
+			return Session{ID: name, Timestamp: stat.ModTime()}, nil
+		}) {
+			got = append(got, session.ID)
+		}
+		if !slices.Equal(got, tc.want) || !slices.Equal(parsed, tc.parsed) {
+			t.Errorf("limit %d returned %v after parsing %v, want %v after parsing %v", tc.limit, got, parsed, tc.want, tc.parsed)
+		}
+	}
+}
+
+func TestClaudeListLimitKeepsNewestAcrossProjects(t *testing.T) {
+	home := t.TempDir()
+	now := time.Now()
+	for i, name := range []string{"newest", "middle", "oldest"} {
+		dir := filepath.Join(home, ".claude", "projects", "-project-"+name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, name+".jsonl")
+		if err := os.WriteFile(path, []byte(`{"type":"user","message":{"role":"user","content":"hello"}}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		modTime := now.Add(-time.Duration(i) * time.Hour)
+		if err := os.Chtimes(path, modTime, modTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sessions, err := (&ClaudeAdapter{homeDir: home}).ListSessions("", 2)
+	if err != nil || len(sessions) != 2 || sessions[0].ID != "newest" || sessions[1].ID != "middle" {
+		t.Fatalf("unexpected sessions: %+v, %v", sessions, err)
+	}
+	// Without a path in the log, the project is the directory of the file.
+	if want := filepath.Join(home, ".claude", "projects", "-project-newest"); sessions[0].ProjectPath != want {
+		t.Errorf("project path %q, want %q", sessions[0].ProjectPath, want)
 	}
 }

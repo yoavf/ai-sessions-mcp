@@ -92,27 +92,48 @@ func (c *ClaudeAdapter) ListSessions(projectPath string, limit int) ([]Session, 
 		return nil, fmt.Errorf("failed to list session files: %w", err)
 	}
 
-	sessions := make([]Session, 0, len(files))
-	for _, filePath := range files {
-		session, err := c.parseSessionMetadata(filePath, projectPath)
+	return newestSessions(files, limit, func(filePath string) (Session, error) {
+		return c.parseSessionMetadata(filePath, projectPath)
+	}), nil
+}
+
+// newestSessions parses session files, newest first, until it has limit
+// sessions. Session files can be very large, so the ones beyond the limit are
+// not read. A limit of 0 means no limit.
+func newestSessions(files []string, limit int, parse func(filePath string) (Session, error)) []Session {
+	type sessionFile struct {
+		path    string
+		modTime time.Time
+	}
+	candidates := make([]sessionFile, 0, len(files))
+	for _, path := range files {
+		stat, err := os.Stat(path)
 		if err != nil {
-			// Skip files we can't parse
 			continue
+		}
+		candidates = append(candidates, sessionFile{path, stat.ModTime()})
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return candidates[i].modTime.After(candidates[j].modTime)
+	})
+
+	sessions := []Session{}
+	for _, candidate := range candidates {
+		if limit > 0 && len(sessions) == limit {
+			break
+		}
+		session, err := parse(candidate.path)
+		if err != nil {
+			continue // Skip files we can't parse
 		}
 		sessions = append(sessions, session)
 	}
 
-	// Sort by timestamp (newest first)
-	sort.Slice(sessions, func(i, j int) bool {
+	// A session may have been written to since its file was checked
+	sort.SliceStable(sessions, func(i, j int) bool {
 		return sessions[i].Timestamp.After(sessions[j].Timestamp)
 	})
-
-	// Apply limit
-	if limit > 0 && len(sessions) > limit {
-		sessions = sessions[:limit]
-	}
-
-	return sessions, nil
+	return sessions
 }
 
 // listAllSessions lists sessions from all projects.
@@ -128,40 +149,21 @@ func (c *ClaudeAdapter) listAllSessions(claudeProjectsDir string, limit int) ([]
 		return nil, fmt.Errorf("failed to read projects directory: %w", err)
 	}
 
-	var allSessions []Session
+	var allFiles []string
 	for _, dir := range projectDirs {
 		if !dir.IsDir() {
 			continue
 		}
-
-		projectDir := filepath.Join(claudeProjectsDir, dir.Name())
-		files, err := filepath.Glob(filepath.Join(projectDir, "*.jsonl"))
+		files, err := filepath.Glob(filepath.Join(claudeProjectsDir, dir.Name(), "*.jsonl"))
 		if err != nil {
 			continue
 		}
-
-		projectPath := filepath.Join(claudeProjectsDir, dir.Name())
-
-		for _, filePath := range files {
-			session, err := c.parseSessionMetadata(filePath, projectPath)
-			if err != nil {
-				continue
-			}
-			allSessions = append(allSessions, session)
-		}
+		allFiles = append(allFiles, files...)
 	}
 
-	// Sort by timestamp (newest first)
-	sort.Slice(allSessions, func(i, j int) bool {
-		return allSessions[i].Timestamp.After(allSessions[j].Timestamp)
-	})
-
-	// Apply limit
-	if limit > 0 && len(allSessions) > limit {
-		allSessions = allSessions[:limit]
-	}
-
-	return allSessions, nil
+	return newestSessions(allFiles, limit, func(filePath string) (Session, error) {
+		return c.parseSessionMetadata(filePath, filepath.Dir(filePath))
+	}), nil
 }
 
 // parseSessionMetadata extracts metadata from a Claude Code session file.

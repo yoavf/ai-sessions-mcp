@@ -140,7 +140,7 @@ func TestOpenRolloutFindsOtherForm(t *testing.T) {
 	check := func(path string) {
 		t.Helper()
 		for _, offset := range []int64{0, 10} {
-			content, _, err := openRollout(path, offset)
+			content, err := openRollout(path, offset)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -159,7 +159,7 @@ func TestOpenRolloutFindsOtherForm(t *testing.T) {
 	if err := os.Remove(compressed); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := openRollout(plain, 0); !os.IsNotExist(err) {
+	if _, err := openRollout(plain, 0); !os.IsNotExist(err) {
 		t.Errorf("expected a missing file error, got %v", err)
 	}
 }

@@ -55,6 +55,10 @@ func NewCache(dbPath string) (*Cache, error) {
 		db.Close()
 		return nil, fmt.Errorf("failed to update schema: %w", err)
 	}
+	if err := expireSplitCodexSessions(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to update index: %w", err)
+	}
 
 	return &Cache{db: db}, nil
 }
@@ -78,6 +82,29 @@ func addTruncatedColumn(db *sql.DB) error {
 		return nil
 	}
 	return alterErr
+}
+
+// expireSplitCodexSessions marks for reindexing, once, the Codex sessions that
+// continue in a second file (rollout-<time>-<session>_<rollout>.jsonl). Before
+// version 1 of the index, only the text of one of the files was indexed.
+func expireSplitCodexSessions(db *sql.DB) error {
+	var version int
+	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version >= 1 {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE sessions SET file_mtime = 0
+		WHERE source = 'codex' AND file_path LIKE '%rollout-%\_%' ESCAPE '\'`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("PRAGMA user_version = 1"); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Close closes the database connection

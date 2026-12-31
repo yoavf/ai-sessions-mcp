@@ -30,53 +30,54 @@ func isCompressed(path string) bool {
 }
 
 // openRollout opens a rollout in whichever form it is in now, as Codex may have
-// switched it since path was found. The returned info describes the file on
-// disk. The offset, like the content, is that of the uncompressed rollout.
-func openRollout(path string, offset int64) (io.ReadCloser, os.FileInfo, error) {
-	content, info, err := openRolloutFile(path, offset)
+// switched it since path was found. The offset, like the content, is that of
+// the uncompressed rollout.
+func openRollout(path string, offset int64) (*rolloutContent, error) {
+	content, err := openRolloutFile(path, offset)
 	if errors.Is(err, fs.ErrNotExist) {
 		other := plainRolloutPath(path)
 		if other == path {
 			other += compressedSuffix
 		}
-		if content, info, otherErr := openRolloutFile(other, offset); !errors.Is(otherErr, fs.ErrNotExist) {
-			return content, info, otherErr
+		if content, otherErr := openRolloutFile(other, offset); !errors.Is(otherErr, fs.ErrNotExist) {
+			return content, otherErr
 		}
 	}
-	return content, info, err
+	return content, err
 }
 
-func openRolloutFile(path string, offset int64) (io.ReadCloser, os.FileInfo, error) {
+func openRolloutFile(path string, offset int64) (*rolloutContent, error) {
 	if !isCompressed(path) {
 		file, content, info, err := openSnapshot(path, offset)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		return &rolloutContent{Reader: content, close: func() { file.Close() }}, info, nil
+		return &rolloutContent{Reader: content, info: info, close: func() { file.Close() }}, nil
 	}
 
 	file, content, info, err := openSnapshot(path, 0)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	// One goroutine and small buffers: many files are opened for a single line.
 	decoder, err := zstd.NewReader(content, zstd.WithDecoderConcurrency(1),
 		zstd.WithDecoderLowmem(true), zstd.WithDecoderMaxWindow(maxZstdWindow))
 	if err != nil {
 		file.Close()
-		return nil, nil, err
+		return nil, err
 	}
-	rollout := &rolloutContent{Reader: decoder, close: func() { decoder.Close(); file.Close() }}
+	rollout := &rolloutContent{Reader: decoder, info: info, close: func() { decoder.Close(); file.Close() }}
 	if _, err := io.CopyN(io.Discard, decoder, offset); err != nil {
 		rollout.Close()
-		return nil, nil, fmt.Errorf("failed to skip to offset %d: %w", offset, err)
+		return nil, fmt.Errorf("failed to skip to offset %d: %w", offset, err)
 	}
-	return rollout, info, nil
+	return rollout, nil
 }
 
 // rolloutContent is the uncompressed content of an open rollout.
 type rolloutContent struct {
 	io.Reader
+	info  os.FileInfo // the file on disk, whichever form it is in
 	close func()
 }
 
@@ -88,7 +89,7 @@ func (r *rolloutContent) Close() error {
 // ReadSessionFile returns the text of a session file, uncompressed. It reports
 // false, and reads no further, if that is larger than limit bytes.
 func ReadSessionFile(path string, limit int64) (data []byte, ok bool, err error) {
-	content, _, err := openRolloutFile(path, 0)
+	content, err := openRolloutFile(path, 0)
 	if err != nil {
 		return nil, false, err
 	}

@@ -264,7 +264,7 @@ func addSearchSessionsTool(server *mcp.Server, adaptersMap map[string]adapters.S
 // A variable so tests can lower it.
 var maxIndexedBytes = 16 << 20
 
-const partialIndexNotice = "This session is too large to index in full. Some of its messages cannot be found by searching; use get_session to read them."
+const partialIndexNotice = "Not all of this session is indexed. Some of its messages cannot be found by searching; use get_session to read them."
 
 // indexing holds a token while sessions are being indexed. Clients retry calls
 // that time out, and overlapping runs would repeat the same work.

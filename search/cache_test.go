@@ -177,6 +177,58 @@ func TestNeedsReindexFollowsMovedFile(t *testing.T) {
 	check(moved, moved)
 }
 
+func TestSplitCodexSessionsAreReindexedOnce(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "cache.db")
+	cache, err := NewCache(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"whole": filepath.Join(dir, "rollout-1-whole.jsonl"),
+		"split": filepath.Join(dir, "rollout-1-split_2.jsonl"),
+	}
+	index := func(id string) {
+		t.Helper()
+		if err := cache.IndexSession(adapters.Session{ID: id, Source: "codex", Timestamp: time.Now(), FilePath: files[id]}, "keyword"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(id string, want bool) {
+		t.Helper()
+		if needs, err := cache.NeedsReindex(id, files[id]); err != nil || needs != want {
+			t.Errorf("NeedsReindex(%q) = %v, %v; want %v", id, needs, err, want)
+		}
+	}
+	reopen := func() {
+		t.Helper()
+		if err := cache.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if cache, err = NewCache(dbPath); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for id, path := range files {
+		if err := os.WriteFile(path, []byte("test"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		index(id)
+	}
+	// As left by a version that did not join split sessions.
+	if _, err := cache.db.Exec("PRAGMA user_version = 0"); err != nil {
+		t.Fatal(err)
+	}
+
+	reopen()
+	defer func() { cache.Close() }()
+	check("whole", false)
+	check("split", true)
+	index("split")
+	reopen()
+	check("split", false)
+}
+
 func TestCountTermsMatchesTokenize(t *testing.T) {
 	for _, text := range []string{
 		"", "a", "Hello, HELLO! numbers123 stay; x y z.", "ΑΒΓ İstanbul naïve ÀÉ é 日本語 x日", "bad\xffutf8 \xf0 end", "trailing",

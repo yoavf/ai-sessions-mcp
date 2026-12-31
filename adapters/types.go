@@ -50,8 +50,8 @@ type Message struct {
 	// Metadata contains agent-specific additional data (e.g., tool calls, thinking blocks)
 	Metadata map[string]interface{} `json:"metadata,omitempty"`
 
-	// Truncated is set when Content is not the original message but a notice
-	// saying that the message was too large to return.
+	// Truncated is set when Content is not an original message but a notice
+	// saying that something was left out, such as a message too large to return.
 	Truncated bool `json:"truncated,omitempty"`
 }
 

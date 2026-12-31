@@ -1,7 +1,6 @@
 package adapters
 
 import (
-	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -93,27 +92,48 @@ func (c *ClaudeAdapter) ListSessions(projectPath string, limit int) ([]Session, 
 		return nil, fmt.Errorf("failed to list session files: %w", err)
 	}
 
-	sessions := make([]Session, 0, len(files))
-	for _, filePath := range files {
-		session, err := c.parseSessionMetadata(filePath, projectPath)
+	return newestSessions(files, limit, func(filePath string) (Session, error) {
+		return c.parseSessionMetadata(filePath, projectPath)
+	}), nil
+}
+
+// newestSessions parses session files, newest first, until it has limit
+// sessions. Session files can be very large, so the ones beyond the limit are
+// not read. A limit of 0 means no limit.
+func newestSessions(files []string, limit int, parse func(filePath string) (Session, error)) []Session {
+	type sessionFile struct {
+		path    string
+		modTime time.Time
+	}
+	candidates := make([]sessionFile, 0, len(files))
+	for _, path := range files {
+		stat, err := os.Stat(path)
 		if err != nil {
-			// Skip files we can't parse
 			continue
+		}
+		candidates = append(candidates, sessionFile{path, stat.ModTime()})
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return candidates[i].modTime.After(candidates[j].modTime)
+	})
+
+	sessions := []Session{}
+	for _, candidate := range candidates {
+		if limit > 0 && len(sessions) == limit {
+			break
+		}
+		session, err := parse(candidate.path)
+		if err != nil {
+			continue // Skip files we can't parse
 		}
 		sessions = append(sessions, session)
 	}
 
-	// Sort by timestamp (newest first)
-	sort.Slice(sessions, func(i, j int) bool {
+	// A session may have been written to since its file was checked
+	sort.SliceStable(sessions, func(i, j int) bool {
 		return sessions[i].Timestamp.After(sessions[j].Timestamp)
 	})
-
-	// Apply limit
-	if limit > 0 && len(sessions) > limit {
-		sessions = sessions[:limit]
-	}
-
-	return sessions, nil
+	return sessions
 }
 
 // listAllSessions lists sessions from all projects.
@@ -129,46 +149,29 @@ func (c *ClaudeAdapter) listAllSessions(claudeProjectsDir string, limit int) ([]
 		return nil, fmt.Errorf("failed to read projects directory: %w", err)
 	}
 
-	var allSessions []Session
+	var allFiles []string
 	for _, dir := range projectDirs {
 		if !dir.IsDir() {
 			continue
 		}
-
-		projectDir := filepath.Join(claudeProjectsDir, dir.Name())
-		files, err := filepath.Glob(filepath.Join(projectDir, "*.jsonl"))
+		files, err := filepath.Glob(filepath.Join(claudeProjectsDir, dir.Name(), "*.jsonl"))
 		if err != nil {
 			continue
 		}
-
-		projectPath := filepath.Join(claudeProjectsDir, dir.Name())
-
-		for _, filePath := range files {
-			session, err := c.parseSessionMetadata(filePath, projectPath)
-			if err != nil {
-				continue
-			}
-			allSessions = append(allSessions, session)
-		}
+		allFiles = append(allFiles, files...)
 	}
 
-	// Sort by timestamp (newest first)
-	sort.Slice(allSessions, func(i, j int) bool {
-		return allSessions[i].Timestamp.After(allSessions[j].Timestamp)
-	})
-
-	// Apply limit
-	if limit > 0 && len(allSessions) > limit {
-		allSessions = allSessions[:limit]
-	}
-
-	return allSessions, nil
+	return newestSessions(allFiles, limit, func(filePath string) (Session, error) {
+		return c.parseSessionMetadata(filePath, filepath.Dir(filePath))
+	}), nil
 }
 
 // parseSessionMetadata extracts metadata from a Claude Code session file.
-// It reads the first few lines to get the summary and first user message.
+// It streams the whole file to get the summary, the first user message and the
+// number of user messages. Records over maxRecordBytes are left out of these;
+// GetSession reports them as omitted messages.
 func (c *ClaudeAdapter) parseSessionMetadata(filePath, projectPath string) (Session, error) {
-	file, err := os.Open(filePath)
+	file, content, stat, err := openSnapshot(filePath, 0)
 	if err != nil {
 		return Session{}, fmt.Errorf("failed to read session file: %w", err)
 	}
@@ -180,15 +183,12 @@ func (c *ClaudeAdapter) parseSessionMetadata(filePath, projectPath string) (Sess
 	session.ProjectPath = projectPath
 	session.FilePath = filePath
 
-	// Get file modification time as a fallback timestamp
-	if stat, err := os.Stat(filePath); err == nil {
-		session.Timestamp = stat.ModTime()
-	}
+	session.Timestamp = stat.ModTime()
 
 	// Fast check: does this file contain ANY user messages?
 	// We look for `"type":"user"` which appears in user message entries.
 	// This is much faster than JSON parsing and allows us to skip empty sessions early.
-	hasUserMessages, err := readerContains(file, []byte(`"type":"user"`))
+	hasUserMessages, err := readerContains(content, []byte(`"type":"user"`))
 	if err != nil {
 		return Session{}, fmt.Errorf("failed to read session file: %w", err)
 	}
@@ -199,18 +199,31 @@ func (c *ClaudeAdapter) parseSessionMetadata(filePath, projectPath string) (Sess
 	}
 
 	// File has user messages - do full JSON parse to get exact count and first message
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return Session{}, fmt.Errorf("failed to read session file: %w", err)
-	}
-	scanner := bufio.NewScanner(file)
 	foundFirstMessage := false
 	userMessageCount := 0
 	projectPathFromLog := ""
+	reader := newJSONLReader(io.NewSectionReader(file, 0, stat.Size()), func(head []byte) bool {
+		if projectPathFromLog == "" {
+			return true // Any type of record can hold the project path
+		}
+		h := parseRecordHead(head, "message")
+		return h.Type == "" || h.Type == "summary" || (h.Type == "user" && !h.Sidechain)
+	})
 
 	// Read through the file to find summary and first user message
-	for scanner.Scan() {
+	for {
+		record, err := reader.next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return Session{}, fmt.Errorf("error reading session file: %w", err)
+		}
+		if record.tooLarge {
+			continue
+		}
 		var msg claudeMessage
-		if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
+		if err := json.Unmarshal(record.data, &msg); err != nil {
 			continue // Skip malformed lines
 		}
 
@@ -262,10 +275,6 @@ func (c *ClaudeAdapter) parseSessionMetadata(filePath, projectPath string) (Sess
 				foundFirstMessage = true
 			}
 		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		return session, fmt.Errorf("error reading session file: %w", err)
 	}
 
 	// If no valid first message was found, use a placeholder

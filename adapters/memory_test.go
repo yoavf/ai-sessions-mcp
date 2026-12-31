@@ -195,21 +195,20 @@ func TestClaudeMemoryStaysBounded(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// Claude sessions are only listed if every line fits in 64 KB.
 	path := filepath.Join(dir, "big.jsonl")
-	reply := strings.Repeat("reply words ", 5000)
-	writeLines(t, path, 1400, func(i int) string {
-		return fmt.Sprintf(`{"type":"user","message":{"role":"user","content":"question %d"}}`+"\n"+
+	reply := strings.Repeat("reply words ", 2*testMB/12)
+	writeLines(t, path, 48, func(i int) string {
+		return fmt.Sprintf(`{"type":"user","cwd":"/work/project","message":{"role":"user","content":"question %d"}}`+"\n"+
 			`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"%s"}]}}`+"\n", i, reply)
 	})
 	adapter := &ClaudeAdapter{homeDir: home}
 	requireBounded(t, path, func() {
 		sessions, err := adapter.ListSessions("", 0)
-		if err != nil || len(sessions) != 1 || sessions[0].UserMessageCount != 1400 {
+		if err != nil || len(sessions) != 1 || sessions[0].UserMessageCount != 48 || sessions[0].ProjectPath != "/work/project" {
 			t.Errorf("unexpected sessions: %+v, %v", sessions, err)
 		}
-		messages, err := adapter.GetSession("big", 1399, 2)
-		if err != nil || len(messages) != 2 || messages[0].Content != "question 1399" {
+		messages, err := adapter.GetSession("big", 47, 2)
+		if err != nil || len(messages) != 2 || messages[0].Content != "question 47" {
 			t.Errorf("unexpected messages: %d, %v", len(messages), err)
 		}
 	})

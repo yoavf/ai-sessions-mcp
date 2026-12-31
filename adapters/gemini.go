@@ -197,7 +197,12 @@ func geminiSessionFiles(chatsDir string) ([]string, error) {
 // parseSessionMetadata extracts metadata from a Gemini session file.
 func (g *GeminiAdapter) parseSessionMetadata(filePath, projectPath string) (Session, error) {
 	geminiSess, err := loadGeminiSession(filePath)
-	if err != nil {
+	notice := tooLargeNotice(err)
+	if notice != "" {
+		// List the session anyway, saying why it cannot be read.
+		head := documentHeadStrings(filePath)
+		geminiSess = &geminiSession{SessionID: head["sessionId"], StartTime: head["startTime"]}
+	} else if err != nil {
 		return Session{}, err
 	}
 
@@ -210,6 +215,8 @@ func (g *GeminiAdapter) parseSessionMetadata(filePath, projectPath string) (Sess
 		ProjectPath: resolvedProjectPath,
 		FilePath:    filePath,
 		Summary:     geminiSess.Summary,
+
+		FirstMessage: notice,
 	}
 
 	// Parse timestamp from first message or startTime
@@ -253,7 +260,7 @@ func (g *GeminiAdapter) parseSessionMetadata(filePath, projectPath string) (Sess
 // updates, message replacements, and rewind markers.
 func loadGeminiSession(filePath string) (*geminiSession, error) {
 	if filepath.Ext(filePath) == ".json" {
-		data, err := os.ReadFile(filePath)
+		data, err := readFileUpTo(filePath, maxDocumentBytes)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read session file: %w", err)
 		}
@@ -269,6 +276,16 @@ func loadGeminiSession(filePath string) (*geminiSession, error) {
 		return nil, fmt.Errorf("failed to read session file: %w", err)
 	}
 	defer file.Close()
+
+	// Later records can replace or rewind earlier ones, so the whole recording
+	// has to be held in memory.
+	stat, err := file.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("failed to read session file: %w", err)
+	}
+	if stat.Size() > maxDocumentBytes {
+		return nil, &fileTooLargeError{size: stat.Size(), limit: maxDocumentBytes}
+	}
 
 	session := &geminiSession{}
 	messageIndex := make(map[string]int)
@@ -351,7 +368,7 @@ func loadGeminiSession(filePath string) (*geminiSession, error) {
 		applyMetadata(record)
 	}
 
-	reader := bufio.NewReader(file)
+	reader := bufio.NewReader(io.LimitReader(file, stat.Size()))
 	for {
 		line, readErr := readGeminiJSONLRecord(reader, maxGeminiJSONLRecordSize)
 		if errors.Is(readErr, io.EOF) {
@@ -404,7 +421,7 @@ func extractFirstLineFromContent(content interface{}) string {
 				if len(trimmed) > 200 {
 					return trimmed[:200] + "..."
 				}
-				return trimmed
+				return strings.Clone(trimmed) // Do not keep the whole text in memory
 			}
 		}
 	case []interface{}:
@@ -451,6 +468,9 @@ func (g *GeminiAdapter) GetSession(sessionID string, page, pageSize int) ([]Mess
 		for _, file := range files {
 			// Read and check if this is the right session
 			sess, err := loadGeminiSession(file)
+			if tooLargeNotice(err) != "" && documentHeadStrings(file)["sessionId"] == sessionID {
+				return nil, err
+			}
 			if err != nil {
 				continue
 			}
@@ -476,18 +496,16 @@ func (g *GeminiAdapter) GetSession(sessionID string, page, pageSize int) ([]Mess
 		return nil, err
 	}
 
-	// Apply pagination
-	start := page * pageSize
-	if start >= len(messages) {
-		return []Message{}, nil
-	}
+	return collectPage(page, pageSize, visitSlice(messages))
+}
 
-	end := start + pageSize
-	if end > len(messages) {
-		end = len(messages)
+// VisitMessages implements MessageVisitor.
+func (g *GeminiAdapter) VisitMessages(session Session, visit func(Message) error) error {
+	messages, err := g.readAllMessages(session.FilePath)
+	if err != nil {
+		return err
 	}
-
-	return messages[start:end], nil
+	return visitSlice(messages)(visit)
 }
 
 // readAllMessages reads all messages from a Gemini session file.

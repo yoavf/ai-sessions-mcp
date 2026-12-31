@@ -1,14 +1,15 @@
 package adapters
 
 import (
-	"bufio"
-	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -17,6 +18,21 @@ import (
 // Files are named rollout-*.jsonl and contain structured log entries.
 type CodexAdapter struct {
 	homeDir string
+
+	// scans remembers how far each rollout has been read. Rollouts are only
+	// ever appended to, so listing sessions again reads just the new part.
+	// scanMu is held while scanning, so overlapping requests share one pass.
+	scanMu sync.Mutex
+	scans  map[string]*codexScan
+}
+
+// codexScan is the metadata found in the first offset bytes of a rollout.
+type codexScan struct {
+	info   sessionInfo
+	offset int64
+	stat   os.FileInfo
+	// latest also covers a last line that was still incomplete.
+	latest sessionInfo
 }
 
 // NewCodexAdapter creates a new Codex CLI session adapter.
@@ -112,7 +128,7 @@ func (c *CodexAdapter) ListSessions(projectPath string, limit int) ([]Session, e
 	// Parse each file and filter by project path
 	var sessions []Session
 	for _, file := range allFiles {
-		info, err := c.scanRolloutFile(file, projectPath)
+		info, err := c.scanRolloutFile(file)
 		if err != nil || !info.CWDMatches(projectPath) {
 			continue
 		}
@@ -168,7 +184,7 @@ func (c *CodexAdapter) listAllSessions(sessionDirs []string, limit int) ([]Sessi
 
 	var allSessions []Session
 	for _, file := range allFiles {
-		info, err := c.scanRolloutFile(file, "")
+		info, err := c.scanRolloutFile(file)
 		if err != nil || info.CWD == "" {
 			continue
 		}
@@ -222,140 +238,168 @@ func (c *CodexAdapter) findRolloutFiles(root string) ([]string, error) {
 	return files, err
 }
 
-// scanRolloutFile scans a Codex rollout file to extract session information.
-// It reads until it finds both the CWD and the first user message.
-func (c *CodexAdapter) scanRolloutFile(filePath, targetCWD string) (*sessionInfo, error) {
-	// Performance optimization: Quick pre-scan using fast byte search
-	// to detect if there are any user messages before doing expensive JSON parsing.
-	fileData, err := os.ReadFile(filePath)
+// isCodexMessage reports whether a record is, or may be, a message. Most of a
+// long rollout is tool output and "compacted" context snapshots, which can be
+// very large.
+func isCodexMessage(h recordHead) bool {
+	return (h.Type == "" || h.Type == "response_item") &&
+		(h.NestedType == "" || h.NestedType == "message")
+}
+
+// wantCodexMetadata selects the records that describe a session: its metadata,
+// and the user messages that are counted.
+func wantCodexMetadata(head []byte) bool {
+	h := parseRecordHead(head, "payload")
+	return h.Type == "session_meta" || h.Type == "turn_context" ||
+		isCodexMessage(h) && (h.NestedRole == "" || h.NestedRole == "user")
+}
+
+// scanRolloutFile reads a Codex rollout file to extract session information,
+// resuming from the previous scan if the file has only grown since.
+func (c *CodexAdapter) scanRolloutFile(filePath string) (*sessionInfo, error) {
+	c.scanMu.Lock()
+	defer c.scanMu.Unlock()
+
+	scan := c.scans[filePath]
+	if scan != nil {
+		stat, err := os.Stat(filePath)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read rollout file: %w", err)
+		}
+		if !os.SameFile(stat, scan.stat) || stat.Size() < scan.stat.Size() {
+			scan = nil // Replaced or rewritten: start over
+		} else if stat.Size() == scan.stat.Size() && stat.ModTime().Equal(scan.stat.ModTime()) {
+			info := scan.latest
+			return &info, nil
+		}
+	}
+	if scan == nil {
+		scan = &codexScan{info: sessionInfo{FilePath: filePath}}
+	}
+
+	file, content, stat, err := openSnapshot(filePath, scan.offset)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read rollout file: %w", err)
 	}
+	defer file.Close()
 
-	info := &sessionInfo{
-		FilePath: filePath,
+	next := codexScan{info: scan.info, stat: stat}
+	next.latest = next.info
+	reader := newJSONLReader(content, wantCodexMetadata)
+	for {
+		record, err := reader.next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("error scanning rollout file: %w", err)
+		}
+		if !record.complete {
+			// Read this line again next time, when it may be finished.
+			reader.offset -= record.size
+			next.latest = next.info
+			c.applyRecord(&next.latest, record)
+			break
+		}
+		c.applyRecord(&next.info, record)
+		next.latest = next.info
+	}
+	next.offset = scan.offset + reader.offset
+
+	if c.scans == nil {
+		c.scans = make(map[string]*codexScan)
+	}
+	c.scans[filePath] = &next
+	info := next.latest
+	return &info, nil
+}
+
+// applyRecord updates session information from one rollout record.
+func (c *CodexAdapter) applyRecord(info *sessionInfo, record jsonlRecord) {
+	if record.tooLarge {
+		return // GetSession reports the omitted message
+	}
+	var entry codexEntry
+	if err := json.Unmarshal(record.data, &entry); err != nil {
+		return // Skip malformed lines
 	}
 
-	// Fast check: does this file contain ANY user messages?
-	// We look for `"role":"user"` which appears in user message entries.
-	// This is much faster than JSON parsing.
-	hasUserMessages := bytes.Contains(fileData, []byte(`"role":"user"`))
-
-	// If no user messages, we still need CWD/metadata, but can skip detailed parsing
-	if !hasUserMessages {
-		// Quick scan for just CWD and session metadata
-		scanner := bufio.NewScanner(bytes.NewReader(fileData))
-		buf := make([]byte, 0, 1024*1024)
-		scanner.Buffer(buf, 10*1024*1024)
-
-		for scanner.Scan() {
-			var entry codexEntry
-			if err := json.Unmarshal(scanner.Bytes(), &entry); err != nil {
-				continue
-			}
-
-			switch entry.Type {
-			case "session_meta":
-				if cwd, ok := entry.Payload["cwd"].(string); ok && info.CWD == "" {
-					if resolved, err := filepath.EvalSymlinks(cwd); err == nil {
-						info.CWD = resolved
-					} else {
-						info.CWD = filepath.Clean(cwd)
-					}
-				}
-				if id, ok := entry.Payload["id"].(string); ok && info.ID == "" {
-					info.ID = id
-				}
-				if ts, ok := entry.Payload["timestamp"].(string); ok && info.SessionMetaTimestamp == "" {
-					info.SessionMetaTimestamp = ts
-				}
-			case "turn_context":
-				if cwd, ok := entry.Payload["cwd"].(string); ok && info.CWD == "" {
-					if resolved, err := filepath.EvalSymlinks(cwd); err == nil {
-						info.CWD = resolved
-					} else {
-						info.CWD = filepath.Clean(cwd)
-					}
-				}
-			}
-
-			// Early exit once we have CWD and session metadata
-			if info.CWD != "" && info.ID != "" {
-				break
-			}
+	switch entry.Type {
+	case "session_meta":
+		info.setCWD(entry.Payload)
+		if id, ok := entry.Payload["id"].(string); ok && info.ID == "" {
+			info.ID = id
+		}
+		if ts, ok := entry.Payload["timestamp"].(string); ok && info.SessionMetaTimestamp == "" {
+			info.SessionMetaTimestamp = ts
 		}
 
-		info.UserMessageCount = 0
-		return info, nil
+	case "turn_context":
+		info.setCWD(entry.Payload)
+
+	case "response_item":
+		if entry.Payload["type"] != "message" || entry.Payload["role"] != "user" {
+			return
+		}
+		content, ok := entry.Payload["content"].([]interface{})
+		if !ok {
+			return
+		}
+		text := c.stripSessionPrefixes(c.extractUserText(content))
+		if text == "" {
+			return
+		}
+
+		info.UserMessageCount++
+		if info.FirstUserMessage == "" {
+			// Cloned so the cached line does not keep the whole message alive.
+			info.FirstUserMessage = strings.Clone(c.extractFirstLine(text))
+			info.FirstMessageTimestamp = entry.Timestamp
+			if info.FirstMessageTimestamp == "" {
+				info.FirstMessageTimestamp = info.SessionMetaTimestamp
+			}
+		}
 	}
+}
 
-	// File has user messages - do full JSON parse to get exact count and first message
-	scanner := bufio.NewScanner(bytes.NewReader(fileData))
-	buf := make([]byte, 0, 1024*1024) // 1MB buffer
-	scanner.Buffer(buf, 10*1024*1024) // Max 10MB per line
+// setCWD records the first working directory seen, resolved to its real path.
+func (info *sessionInfo) setCWD(payload map[string]interface{}) {
+	cwd, ok := payload["cwd"].(string)
+	if !ok || info.CWD != "" {
+		return
+	}
+	if resolved, err := filepath.EvalSymlinks(cwd); err == nil {
+		info.CWD = resolved
+	} else {
+		info.CWD = filepath.Clean(cwd)
+	}
+}
 
-	for scanner.Scan() {
+// rolloutID returns a rollout's session ID, normally from its first line.
+func rolloutID(filePath string) (string, error) {
+	file, content, _, err := openSnapshot(filePath, 0)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+
+	reader := newJSONLReader(content, func(head []byte) bool {
+		h := parseRecordHead(head, "payload")
+		return h.Type == "" || h.Type == "session_meta"
+	})
+	for {
+		record, err := reader.next()
+		if err != nil {
+			return "", err
+		}
 		var entry codexEntry
-		if err := json.Unmarshal(scanner.Bytes(), &entry); err != nil {
-			continue // Skip malformed lines
+		if record.tooLarge || json.Unmarshal(record.data, &entry) != nil || entry.Type != "session_meta" {
+			continue
 		}
-
-		switch entry.Type {
-		case "session_meta":
-			if cwd, ok := entry.Payload["cwd"].(string); ok && info.CWD == "" {
-				// Resolve to real path
-				if resolved, err := filepath.EvalSymlinks(cwd); err == nil {
-					info.CWD = resolved
-				} else {
-					info.CWD = filepath.Clean(cwd)
-				}
-			}
-			if id, ok := entry.Payload["id"].(string); ok && info.ID == "" {
-				info.ID = id
-			}
-			if ts, ok := entry.Payload["timestamp"].(string); ok && info.SessionMetaTimestamp == "" {
-				info.SessionMetaTimestamp = ts
-			}
-
-		case "turn_context":
-			if cwd, ok := entry.Payload["cwd"].(string); ok && info.CWD == "" {
-				if resolved, err := filepath.EvalSymlinks(cwd); err == nil {
-					info.CWD = resolved
-				} else {
-					info.CWD = filepath.Clean(cwd)
-				}
-			}
-
-		case "response_item":
-			// Look for first user message
-			if riType, ok := entry.Payload["type"].(string); ok && riType == "message" {
-				if role, ok := entry.Payload["role"].(string); ok && role == "user" {
-					if content, ok := entry.Payload["content"].([]interface{}); ok {
-						text := c.stripSessionPrefixes(c.extractUserText(content))
-						if text == "" {
-							continue
-						}
-
-						info.UserMessageCount++
-
-						if info.FirstUserMessage == "" {
-							info.FirstUserMessage = c.extractFirstLine(text)
-							info.FirstMessageTimestamp = entry.Timestamp
-							if info.FirstMessageTimestamp == "" {
-								info.FirstMessageTimestamp = info.SessionMetaTimestamp
-							}
-						}
-					}
-				}
-			}
+		if id, ok := entry.Payload["id"].(string); ok && id != "" {
+			return id, nil
 		}
 	}
-
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("error scanning rollout file: %w", err)
-	}
-
-	return info, nil
 }
 
 // CWDMatches checks if the session's CWD matches the target path.
@@ -491,8 +535,7 @@ func (c *CodexAdapter) GetSession(sessionID string, page, pageSize int) ([]Messa
 		}
 
 		for _, file := range files {
-			// Quick check: does this file contain the session ID?
-			if info, err := c.scanRolloutFile(file, ""); err == nil && info.ID == sessionID {
+			if id, err := rolloutID(file); err == nil && id == sessionID {
 				sessionFile = file
 				break
 			}
@@ -507,90 +550,91 @@ func (c *CodexAdapter) GetSession(sessionID string, page, pageSize int) ([]Messa
 		return nil, fmt.Errorf("session not found: %s", sessionID)
 	}
 
-	// Read all messages from the file
-	messages, err := c.readAllMessages(sessionFile)
-	if err != nil {
-		return nil, err
-	}
-
-	// Apply pagination
-	start := page * pageSize
-	if start >= len(messages) {
-		return []Message{}, nil
-	}
-
-	end := start + pageSize
-	if end > len(messages) {
-		end = len(messages)
-	}
-
-	return messages[start:end], nil
+	return collectPage(page, pageSize, func(visit func(Message) error) error {
+		return c.visitRollout(sessionFile, visit)
+	})
 }
 
-// readAllMessages reads all messages from a Codex rollout file.
-func (c *CodexAdapter) readAllMessages(filePath string) ([]Message, error) {
-	file, err := os.Open(filePath)
+// VisitMessages implements MessageVisitor.
+func (c *CodexAdapter) VisitMessages(session Session, visit func(Message) error) error {
+	return c.visitRollout(session.FilePath, visit)
+}
+
+// visitRollout reads the messages of a Codex rollout file one at a time.
+func (c *CodexAdapter) visitRollout(filePath string, visit func(Message) error) error {
+	file, content, _, err := openSnapshot(filePath, 0)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open rollout file: %w", err)
+		return fmt.Errorf("failed to open rollout file: %w", err)
 	}
 	defer file.Close()
 
-	var messages []Message
-	scanner := bufio.NewScanner(file)
-	buf := make([]byte, 0, 1024*1024)
-	scanner.Buffer(buf, 10*1024*1024)
-
-	for scanner.Scan() {
-		var entry codexEntry
-		if err := json.Unmarshal(scanner.Bytes(), &entry); err != nil {
+	reader := newJSONLReader(content, func(head []byte) bool {
+		return isCodexMessage(parseRecordHead(head, "payload"))
+	})
+	for {
+		record, err := reader.next()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("error reading rollout file: %w", err)
+		}
+		message, ok := c.parseMessage(record)
+		if !ok {
 			continue
 		}
-
-		if entry.Type != "response_item" {
-			continue
+		if err := visit(message); err != nil {
+			return err
 		}
+	}
+}
 
-		if riType, ok := entry.Payload["type"].(string); ok && riType == "message" {
-			if role, ok := entry.Payload["role"].(string); ok {
-				message := Message{
-					Role:     role,
-					Metadata: make(map[string]interface{}),
-				}
+// parseMessage converts a rollout record, reporting false if it is not a
+// message to show.
+func (c *CodexAdapter) parseMessage(record jsonlRecord) (Message, bool) {
+	if record.tooLarge {
+		head := parseRecordHead(record.data, "payload")
+		timestamp, _ := parseCodexTimestamp(head.Timestamp)
+		return omittedMessage(head.NestedRole, timestamp, record.size, recordTooLargeReason()), true
+	}
 
-				// Parse timestamp
-				if ts, err := parseCodexTimestamp(entry.Timestamp); err == nil {
-					message.Timestamp = ts
-				}
+	var entry codexEntry
+	if err := json.Unmarshal(record.data, &entry); err != nil {
+		return Message{}, false
+	}
+	if entry.Type != "response_item" || entry.Payload["type"] != "message" {
+		return Message{}, false
+	}
+	role, ok := entry.Payload["role"].(string)
+	if !ok {
+		return Message{}, false
+	}
 
-				// Extract content
-				if content, ok := entry.Payload["content"].([]interface{}); ok {
-					if role == "user" {
-						message.Content = c.extractUserText(content)
-					} else {
-						// For assistant messages, extract all text parts
-						message.Content = c.extractAllText(content)
-						message.Metadata["raw_content"] = content
-					}
-				}
-
-				// Skip session prefix messages
-				if role == "user" {
-					message.Content = c.stripSessionPrefixes(message.Content)
-					if message.Content == "" {
-						continue
-					}
-				}
-
-				messages = append(messages, message)
-			}
+	message := Message{
+		Role:     role,
+		Metadata: make(map[string]interface{}),
+	}
+	if ts, err := parseCodexTimestamp(entry.Timestamp); err == nil {
+		message.Timestamp = ts
+	}
+	if content, ok := entry.Payload["content"].([]interface{}); ok {
+		if role == "user" {
+			message.Content = c.extractUserText(content)
+		} else {
+			// For assistant messages, extract all text parts
+			message.Content = c.extractAllText(content)
+			message.Metadata["raw_content"] = content
 		}
 	}
 
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("error reading rollout file: %w", err)
+	// Skip session prefix messages
+	if role == "user" {
+		message.Content = c.stripSessionPrefixes(message.Content)
+		if message.Content == "" {
+			return Message{}, false
+		}
 	}
-
-	return messages, nil
+	return message, true
 }
 
 // extractAllText extracts all text from content blocks (for assistant messages).
@@ -625,16 +669,14 @@ func (c *CodexAdapter) SearchSessions(projectPath, query string, limit int) ([]S
 		}
 
 		// Search through full session content
-		messages, err := c.readAllMessages(session.FilePath)
+		found, err := anyMessageContains(query, func(visit func(Message) error) error {
+			return c.visitRollout(session.FilePath, visit)
+		})
 		if err != nil {
 			continue
 		}
-
-		for _, msg := range messages {
-			if strings.Contains(strings.ToLower(msg.Content), query) {
-				matches = append(matches, session)
-				break
-			}
+		if found {
+			matches = append(matches, session)
 		}
 
 		// Apply limit

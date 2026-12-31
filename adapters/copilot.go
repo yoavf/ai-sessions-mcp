@@ -186,8 +186,8 @@ func (c *CopilotAdapter) parseSessionMetadata(filePath string) (Session, error) 
 	// Regex to extract folder path from folder_trust message
 	folderTrustRegex := regexp.MustCompile(`Folder (.+) has been added to trusted folders`)
 
-	// Track file paths seen in tool calls for project path inference
-	var seenFilePaths []string
+	// Common directory of the paths seen in tool calls, for project path inference
+	inferredPath := ""
 	userCount := 0
 
 	scanner := bufio.NewScanner(file)
@@ -245,7 +245,7 @@ func (c *CopilotAdapter) parseSessionMetadata(filePath string) (Session, error) 
 				var args map[string]interface{}
 				if err := json.Unmarshal(data.Arguments, &args); err == nil {
 					if path, ok := args["path"].(string); ok && strings.HasPrefix(path, "/") {
-						seenFilePaths = append(seenFilePaths, path)
+						inferredPath = commonDirectory(inferredPath, path)
 					}
 				}
 			}
@@ -255,8 +255,8 @@ func (c *CopilotAdapter) parseSessionMetadata(filePath string) (Session, error) 
 	session.UserMessageCount = userCount
 
 	// If we don't have a project path from folder_trust, infer from file paths
-	if session.ProjectPath == "" && len(seenFilePaths) > 0 {
-		session.ProjectPath = findCommonDirectory(seenFilePaths)
+	if session.ProjectPath == "" {
+		session.ProjectPath = inferredPath
 	}
 
 	// If we still don't have a timestamp, use file modification time
@@ -281,25 +281,16 @@ func copilotSessionIDFromPath(filePath string) string {
 	return strings.TrimSuffix(filepath.Base(filePath), ".jsonl")
 }
 
-// findCommonDirectory finds the longest common directory path from a list of file paths.
-func findCommonDirectory(paths []string) string {
-	if len(paths) == 0 {
-		return ""
+// commonDirectory narrows common so that it also contains the file at path. An
+// empty common means that no path has been seen yet.
+func commonDirectory(common, path string) string {
+	dir := filepath.Dir(path)
+	if common == "" {
+		return dir
 	}
-	if len(paths) == 1 {
-		return filepath.Dir(paths[0])
+	for !strings.HasPrefix(dir, common) && common != "/" {
+		common = filepath.Dir(common)
 	}
-
-	// Start with the directory of the first path
-	common := filepath.Dir(paths[0])
-
-	for _, p := range paths[1:] {
-		dir := filepath.Dir(p)
-		for !strings.HasPrefix(dir, common) && common != "/" && common != "" {
-			common = filepath.Dir(common)
-		}
-	}
-
 	return common
 }
 
@@ -312,24 +303,14 @@ func (c *CopilotAdapter) GetSession(sessionID string, page, pageSize int) ([]Mes
 		return nil, fmt.Errorf("session not found: %s", sessionID)
 	}
 
-	// Read all messages from the session
-	messages, err := c.readAllMessages(sessionFile)
-	if err != nil {
-		return nil, err
-	}
+	return collectPage(page, pageSize, func(visit func(Message) error) error {
+		return c.visitEvents(sessionFile, visit)
+	})
+}
 
-	// Apply pagination
-	start := page * pageSize
-	if start >= len(messages) {
-		return []Message{}, nil
-	}
-
-	end := start + pageSize
-	if end > len(messages) {
-		end = len(messages)
-	}
-
-	return messages[start:end], nil
+// VisitMessages implements MessageVisitor.
+func (c *CopilotAdapter) VisitMessages(session Session, visit func(Message) error) error {
+	return c.visitEvents(session.FilePath, visit)
 }
 
 func (c *CopilotAdapter) resolveSessionFile(sessionsDir, sessionID string) string {
@@ -345,15 +326,14 @@ func (c *CopilotAdapter) resolveSessionFile(sessionsDir, sessionID string) strin
 	return ""
 }
 
-// readAllMessages reads all messages from a Copilot CLI session file.
-func (c *CopilotAdapter) readAllMessages(filePath string) ([]Message, error) {
+// visitEvents reads the messages of a Copilot CLI session file one at a time.
+func (c *CopilotAdapter) visitEvents(filePath string, visit func(Message) error) error {
 	file, err := os.Open(filePath)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open session file: %w", err)
+		return fmt.Errorf("failed to open session file: %w", err)
 	}
 	defer file.Close()
 
-	var messages []Message
 	var currentModel string
 
 	scanner := bufio.NewScanner(file)
@@ -394,7 +374,9 @@ func (c *CopilotAdapter) readAllMessages(filePath string) ([]Message, error) {
 				if currentModel != "" {
 					msg.Metadata["model"] = currentModel
 				}
-				messages = append(messages, msg)
+				if err := visit(msg); err != nil {
+					return err
+				}
 			}
 
 		case "assistant.message":
@@ -426,7 +408,9 @@ func (c *CopilotAdapter) readAllMessages(filePath string) ([]Message, error) {
 					}
 					msg.Metadata["tool_calls"] = toolCalls
 				}
-				messages = append(messages, msg)
+				if err := visit(msg); err != nil {
+					return err
+				}
 			}
 
 		case "tool.execution_complete":
@@ -452,20 +436,22 @@ func (c *CopilotAdapter) readAllMessages(filePath string) ([]Message, error) {
 						msg.Content = string(resultBytes)
 					}
 				}
-				messages = append(messages, msg)
+				if err := visit(msg); err != nil {
+					return err
+				}
 			}
 		}
 	}
 
 	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("error reading session file: %w", err)
+		return fmt.Errorf("error reading session file: %w", err)
 	}
 
-	return messages, nil
+	return nil
 }
 
 // SearchSessions searches Copilot CLI sessions for the given query.
-// It reads each file only once to avoid redundant I/O.
+// Message contents are only read for sessions of the requested project.
 func (c *CopilotAdapter) SearchSessions(projectPath, query string, limit int) ([]Session, error) {
 	sessionsDir := filepath.Join(c.homeDir, ".copilot", "session-state")
 
@@ -494,7 +480,7 @@ func (c *CopilotAdapter) SearchSessions(projectPath, query string, limit int) ([
 	orderedFiles := orderCopilotSessionFiles(files)
 	for _, candidate := range orderedFiles {
 		filePath := candidate.path
-		session, contents, err := c.parseSessionWithContents(filePath)
+		session, err := c.parseSessionMetadata(filePath)
 		if err != nil {
 			continue
 		}
@@ -504,14 +490,15 @@ func (c *CopilotAdapter) SearchSessions(projectPath, query string, limit int) ([
 			continue
 		}
 
-		// Search in all message content
-		found := false
-		for _, content := range contents {
-			if strings.Contains(strings.ToLower(content), query) {
-				found = true
-				break
-			}
-		}
+		// Search in user and assistant messages, as far as they can be read
+		found, _ := anyMessageContains(query, func(visit func(Message) error) error {
+			return c.visitEvents(filePath, func(message Message) error {
+				if message.Role == "tool" {
+					return nil
+				}
+				return visit(message)
+			})
+		})
 
 		if found {
 			matches = append(matches, session)
@@ -579,108 +566,4 @@ func copilotSessionStartTimestamp(filePath string) time.Time {
 		return stat.ModTime()
 	}
 	return time.Time{}
-}
-
-// parseSessionWithContents reads a session file and returns metadata plus all message contents.
-// This avoids reading the file twice when both are needed for searching.
-func (c *CopilotAdapter) parseSessionWithContents(filePath string) (Session, []string, error) {
-	file, err := os.Open(filePath)
-	if err != nil {
-		return Session{}, nil, fmt.Errorf("failed to open session file: %w", err)
-	}
-	defer file.Close()
-
-	session := Session{
-		Source:   "copilot",
-		FilePath: filePath,
-	}
-
-	folderTrustRegex := regexp.MustCompile(`Folder (.+) has been added to trusted folders`)
-	var seenFilePaths []string
-	var contents []string
-	userCount := 0
-
-	scanner := bufio.NewScanner(file)
-	buf := make([]byte, 0, 64*1024)
-	scanner.Buffer(buf, 1024*1024)
-
-	for scanner.Scan() {
-		var event copilotEvent
-		if err := json.Unmarshal(scanner.Bytes(), &event); err != nil {
-			continue
-		}
-
-		switch event.Type {
-		case "session.start":
-			var data copilotSessionStart
-			if err := json.Unmarshal(event.Data, &data); err == nil {
-				session.ID = data.SessionID
-				if data.Context.CWD != "" {
-					session.ProjectPath = data.Context.CWD
-				} else if data.Context.GitRoot != "" {
-					session.ProjectPath = data.Context.GitRoot
-				}
-				if ts, err := time.Parse(time.RFC3339Nano, data.StartTime); err == nil {
-					session.Timestamp = ts
-				} else if ts, err := time.Parse(time.RFC3339, data.StartTime); err == nil {
-					session.Timestamp = ts
-				}
-			}
-
-		case "session.info":
-			var data copilotSessionInfo
-			if err := json.Unmarshal(event.Data, &data); err == nil {
-				if data.InfoType == "folder_trust" {
-					if matches := folderTrustRegex.FindStringSubmatch(data.Message); len(matches) > 1 {
-						session.ProjectPath = matches[1]
-					}
-				}
-			}
-
-		case "user.message":
-			var data copilotUserMessage
-			if err := json.Unmarshal(event.Data, &data); err == nil {
-				userCount++
-				contents = append(contents, data.Content)
-				if session.FirstMessage == "" {
-					session.FirstMessage = extractFirstLine(data.Content)
-				}
-			}
-
-		case "assistant.message":
-			var data copilotAssistantMessage
-			if err := json.Unmarshal(event.Data, &data); err == nil {
-				contents = append(contents, data.Content)
-			}
-
-		case "tool.execution_start":
-			var data copilotToolExecution
-			if err := json.Unmarshal(event.Data, &data); err == nil {
-				var args map[string]interface{}
-				if err := json.Unmarshal(data.Arguments, &args); err == nil {
-					if path, ok := args["path"].(string); ok && strings.HasPrefix(path, "/") {
-						seenFilePaths = append(seenFilePaths, path)
-					}
-				}
-			}
-		}
-	}
-
-	session.UserMessageCount = userCount
-
-	if session.ProjectPath == "" && len(seenFilePaths) > 0 {
-		session.ProjectPath = findCommonDirectory(seenFilePaths)
-	}
-
-	if session.Timestamp.IsZero() {
-		if stat, err := os.Stat(filePath); err == nil {
-			session.Timestamp = stat.ModTime()
-		}
-	}
-
-	if session.ID == "" {
-		session.ID = copilotSessionIDFromPath(filePath)
-	}
-
-	return session, contents, nil
 }

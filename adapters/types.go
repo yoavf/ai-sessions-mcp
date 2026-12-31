@@ -49,6 +49,10 @@ type Message struct {
 
 	// Metadata contains agent-specific additional data (e.g., tool calls, thinking blocks)
 	Metadata map[string]interface{} `json:"metadata,omitempty"`
+
+	// Truncated is set when Content is not the original message but a notice
+	// saying that the message was too large to return.
+	Truncated bool `json:"truncated,omitempty"`
 }
 
 // extractFirstLine extracts the first non-empty line from text, truncating if needed.
@@ -61,7 +65,7 @@ func extractFirstLine(text string) string {
 			if len(trimmed) > 200 {
 				return trimmed[:200] + "..."
 			}
-			return trimmed
+			return strings.Clone(trimmed) // Do not keep the whole text in memory
 		}
 	}
 	return ""

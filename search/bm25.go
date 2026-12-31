@@ -3,8 +3,8 @@ package search
 
 import (
 	"math"
-	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // BM25 parameters (standard values)
@@ -59,35 +59,53 @@ func (s *BM25Scorer) Score(queryTerms []string, termFreqs map[string]int, docLen
 
 // Tokenize converts text to normalized tokens for indexing/searching
 func Tokenize(text string) []string {
-	text = strings.ToLower(text)
-
 	var tokens []string
-	var current strings.Builder
-
-	for _, r := range text {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			current.WriteRune(r)
-		} else {
-			if current.Len() > 0 {
-				token := current.String()
-				// Skip very short tokens (stopwords handled implicitly)
-				if len(token) > 1 {
-					tokens = append(tokens, token)
-				}
-				current.Reset()
-			}
-		}
-	}
-
-	// Don't forget last token
-	if current.Len() > 0 {
-		token := current.String()
-		if len(token) > 1 {
-			tokens = append(tokens, token)
-		}
-	}
-
+	forEachToken(text, func(token []byte) {
+		tokens = append(tokens, string(token))
+	})
 	return tokens
+}
+
+// countTerms returns the frequency of each term in text and the total number of
+// tokens, without building the list of tokens.
+func countTerms(text string) (map[string]int, int) {
+	counts := make(map[string]*int)
+	total := 0
+	forEachToken(text, func(token []byte) {
+		total++
+		if count, ok := counts[string(token)]; ok {
+			*count++
+			return
+		}
+		one := 1
+		counts[string(token)] = &one
+	})
+	freqs := make(map[string]int, len(counts))
+	for term, count := range counts {
+		freqs[term] = *count
+	}
+	return freqs, total
+}
+
+// forEachToken calls fn with each token of text. The slice is reused.
+func forEachToken(text string, fn func(token []byte)) {
+	var token []byte
+	flush := func() {
+		// Skip very short tokens (stopwords handled implicitly)
+		if len(token) > 1 {
+			fn(token)
+		}
+		token = token[:0]
+	}
+	for _, r := range text {
+		r = unicode.ToLower(r)
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			token = utf8.AppendRune(token, r)
+		} else {
+			flush()
+		}
+	}
+	flush()
 }
 
 // TermFrequency counts occurrences of each term in tokens

@@ -209,6 +209,15 @@ Retrieves full session content with pagination.
 - `page` (optional): Page number (default: 0)
 - `page_size` (optional): Messages per page (default: 20)
 
+### Very large sessions
+
+Session files are read a piece at a time, so memory use does not depend on their size. Limits apply only to unusually large data, and the output says when one was reached:
+
+- A Codex or Claude Code message over 10 MB is replaced by a notice with `"truncated": true`. The same happens to messages that would take one `get_session` page over 16 MB; request those with a smaller `page_size`.
+- opencode message parts over 10 MB are left out, and the message metadata has an `omitted_parts` note.
+- Gemini CLI and Mistral Vibe files over 128 MB are listed with a notice, but cannot be read.
+- Search indexes the first 16 MB of text in a session. Matches in a session that is not fully indexed have a `partially_indexed` note.
+
 ## Development
 
 To keep formatting consistent and catch regressions early:

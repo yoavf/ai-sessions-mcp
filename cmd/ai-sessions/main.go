@@ -8,6 +8,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -213,7 +214,10 @@ func addSearchSessionsTool(server *mcp.Server, adaptersMap map[string]adapters.S
 		}
 
 		// Lazy indexing: index sessions that need it
-		if err := indexSessions(adaptersMap, searchCache, args.Source, args.ProjectPath); err != nil {
+		if err := indexSessions(ctx, adaptersMap, searchCache, args.Source, args.ProjectPath); err != nil {
+			if ctx.Err() != nil {
+				return nil, nil, ctx.Err()
+			}
 			log.Printf("Warning: indexing error: %v", err)
 			// Continue with search anyway - we may have some indexed data
 		}
@@ -231,6 +235,9 @@ func addSearchSessionsTool(server *mcp.Server, adaptersMap map[string]adapters.S
 				"session": result.Session,
 				"score":   result.Score,
 				"snippet": result.Snippet,
+			}
+			if result.Partial {
+				matches[i]["partially_indexed"] = partialIndexNotice
 			}
 		}
 
@@ -253,8 +260,25 @@ func addSearchSessionsTool(server *mcp.Server, adaptersMap map[string]adapters.S
 	})
 }
 
+// maxIndexedBytes is how much text of one session is indexed for search.
+// A variable so tests can lower it.
+var maxIndexedBytes = 16 << 20
+
+const partialIndexNotice = "This session is too large to index in full. Some of its messages cannot be found by searching; use get_session to read them."
+
+// indexing holds a token while sessions are being indexed. Clients retry calls
+// that time out, and overlapping runs would repeat the same work.
+var indexing = make(chan struct{}, 1)
+
 // indexSessions lazily indexes sessions that need updating
-func indexSessions(adaptersMap map[string]adapters.SessionAdapter, cache *search.Cache, source string, projectPath string) error {
+func indexSessions(ctx context.Context, adaptersMap map[string]adapters.SessionAdapter, cache *search.Cache, source string, projectPath string) error {
+	select {
+	case indexing <- struct{}{}:
+		defer func() { <-indexing }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
 	// Determine which adapters to index
 	adaptersToQuery := make(map[string]adapters.SessionAdapter)
 	if source != "" {
@@ -274,6 +298,10 @@ func indexSessions(adaptersMap map[string]adapters.SessionAdapter, cache *search
 		}
 
 		for _, session := range sessions {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+
 			// Check if session needs reindexing
 			needsReindex, err := cache.NeedsReindex(session.ID, session.FilePath)
 			if err != nil {
@@ -285,30 +313,19 @@ func indexSessions(adaptersMap map[string]adapters.SessionAdapter, cache *search
 				continue
 			}
 
-			// Get full session content for indexing
-			messages, err := adapter.GetSession(session.ID, 0, 100000) // Get all messages
+			// Get session content for indexing
+			content, partial, err := sessionContent(ctx, adapter, session)
 			if err != nil {
 				log.Printf("Error getting session %s: %v", session.ID, err)
 				continue
 			}
 
-			// Combine all message content
-			contentParts := make([]string, 0, len(messages)+2)
-			if session.FirstMessage != "" {
-				contentParts = append(contentParts, session.FirstMessage)
-			}
-			if session.Summary != "" {
-				contentParts = append(contentParts, session.Summary)
-			}
-			for _, msg := range messages {
-				if msg.Content != "" {
-					contentParts = append(contentParts, msg.Content)
-				}
-			}
-			content := strings.Join(contentParts, " ")
-
 			// Index the session
-			if err := cache.IndexSession(session, content); err != nil {
+			index := cache.IndexSession
+			if partial {
+				index = cache.IndexPartialSession
+			}
+			if err := index(session, content); err != nil {
 				log.Printf("Error indexing session %s: %v", session.ID, err)
 				continue
 			}
@@ -316,6 +333,60 @@ func indexSessions(adaptersMap map[string]adapters.SessionAdapter, cache *search
 	}
 
 	return nil
+}
+
+var errIndexFull = errors.New("index content limit reached")
+
+// sessionContent combines the text of a session for indexing, up to
+// maxIndexedBytes. It reports true if some of the text was left out.
+func sessionContent(ctx context.Context, adapter adapters.SessionAdapter, session adapters.Session) (string, bool, error) {
+	var content strings.Builder
+	partial := false
+	add := func(text string) error {
+		if text == "" {
+			return nil
+		}
+		if content.Len() > 0 {
+			content.WriteByte(' ')
+		}
+		if room := max(0, maxIndexedBytes-content.Len()); len(text) > room {
+			content.WriteString(strings.ToValidUTF8(text[:room], ""))
+			partial = true
+			return errIndexFull
+		}
+		content.WriteString(text)
+		return nil
+	}
+	visit := func(message adapters.Message) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if message.Truncated {
+			partial = true // The notice is not part of the session
+			return nil
+		}
+		return add(message.Content)
+	}
+
+	err := add(session.FirstMessage)
+	if err == nil {
+		err = add(session.Summary)
+	}
+	if err == nil {
+		if visitor, ok := adapter.(adapters.MessageVisitor); ok {
+			err = visitor.VisitMessages(session, visit)
+		} else {
+			var messages []adapters.Message
+			messages, err = adapter.GetSession(session.ID, 0, 100000)
+			for i := 0; err == nil && i < len(messages); i++ {
+				err = visit(messages[i])
+			}
+		}
+	}
+	if err != nil && !errors.Is(err, errIndexFull) {
+		return "", false, err
+	}
+	return content.String(), partial, nil
 }
 
 // Tool 4: get_session

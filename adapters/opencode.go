@@ -3,6 +3,7 @@ package adapters
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -380,7 +381,7 @@ func (o *OpencodeAdapter) getFirstUserMessageAndCount(storageDir, sessionID stri
 	userCount := 0
 
 	for _, file := range files {
-		data, err := os.ReadFile(file)
+		data, err := readFileUpTo(file, maxRecordBytes)
 		if err != nil {
 			continue
 		}
@@ -445,74 +446,75 @@ func (o *OpencodeAdapter) extractFirstLine(text string) string {
 
 // GetSession retrieves the full content of an opencode session with pagination
 func (o *OpencodeAdapter) GetSession(sessionID string, page, pageSize int) ([]Message, error) {
-	messages, err := o.readSessionMessages(sessionID)
+	return collectPage(page, pageSize, func(visit func(Message) error) error {
+		return o.visitSession(sessionID, visit)
+	})
+}
+
+// VisitMessages implements MessageVisitor.
+func (o *OpencodeAdapter) VisitMessages(session Session, visit func(Message) error) error {
+	return o.visitSession(session.ID, visit)
+}
+
+func (o *OpencodeAdapter) visitSession(sessionID string, visit func(Message) error) error {
+	db, err := o.openDatabase()
 	if err != nil {
-		return nil, err
+		return err
 	}
-
-	// Apply pagination
-	start := page * pageSize
-	if start >= len(messages) {
-		return []Message{}, nil
+	if db != nil {
+		defer db.Close()
 	}
-
-	end := start + pageSize
-	if end > len(messages) {
-		end = len(messages)
-	}
-
-	return messages[start:end], nil
+	return o.visitSessionIn(db, sessionID, visit)
 }
 
-func (o *OpencodeAdapter) readSessionMessages(sessionID string) ([]Message, error) {
-	if db, err := o.openDatabase(); err != nil {
-		return nil, err
-	} else if db != nil {
-		messages, found, err := readDatabaseMessages(db, sessionID)
-		db.Close()
-		if err != nil {
-			return nil, err
-		}
-		if found {
-			return messages, nil
+// visitSessionIn reads a session from the database, if there is one and it
+// holds the session, or else from the legacy message files.
+func (o *OpencodeAdapter) visitSessionIn(db *sql.DB, sessionID string, visit func(Message) error) error {
+	if db != nil {
+		if found, err := visitDatabaseMessages(db, sessionID, visit); err != nil || found {
+			return err
 		}
 	}
-	return o.readLegacySessionMessages(sessionID)
-}
-
-func (o *OpencodeAdapter) readLegacySessionMessages(sessionID string) ([]Message, error) {
 	messageDir := filepath.Join(o.homeDir, ".local", "share", "opencode", "storage", "message", sessionID)
 	if _, err := os.Stat(messageDir); os.IsNotExist(err) {
-		return nil, fmt.Errorf("session not found: %s", sessionID)
+		return fmt.Errorf("session not found: %s", sessionID)
 	}
-	return o.readAllMessages(messageDir)
+	return o.visitMessageFiles(messageDir, visit)
 }
 
-func readDatabaseMessages(db *sql.DB, sessionID string) ([]Message, bool, error) {
+// visitDatabaseMessages reads the messages of a session one at a time. It
+// reports false if the database does not hold the session.
+func visitDatabaseMessages(db *sql.DB, sessionID string, visit func(Message) error) (bool, error) {
 	var exists int
 	if err := db.QueryRow("SELECT COUNT(*) FROM session WHERE id = ?", sessionID).Scan(&exists); err != nil {
-		return nil, false, fmt.Errorf("failed to find opencode session: %w", err)
+		return false, fmt.Errorf("failed to find opencode session: %w", err)
 	}
 	if exists == 0 {
-		return nil, false, nil
+		return false, nil
 	}
 
 	rows, err := db.Query(`
-		SELECT id, time_created, data
+		SELECT id, time_created, octet_length(data),
+		       CASE WHEN octet_length(data) <= ? THEN data ELSE '' END
 		FROM message
 		WHERE session_id = ?
-		ORDER BY time_created, id`, sessionID)
+		ORDER BY time_created, id`, maxRecordBytes, sessionID)
 	if err != nil {
-		return nil, true, fmt.Errorf("failed to query opencode messages: %w", err)
+		return true, fmt.Errorf("failed to query opencode messages: %w", err)
 	}
 	defer rows.Close()
 
-	var messages []Message
 	for rows.Next() {
 		var id, rawData string
-		var created int64
-		if err := rows.Scan(&id, &created, &rawData); err != nil {
-			return nil, true, fmt.Errorf("failed to read opencode message: %w", err)
+		var created, size int64
+		if err := rows.Scan(&id, &created, &size, &rawData); err != nil {
+			return true, fmt.Errorf("failed to read opencode message: %w", err)
+		}
+		if size > maxRecordBytes {
+			if err := visit(omittedMessage("", time.UnixMilli(created), size, recordTooLargeReason())); err != nil {
+				return true, err
+			}
+			continue
 		}
 		var data map[string]interface{}
 		if err := json.Unmarshal([]byte(rawData), &data); err != nil {
@@ -539,20 +541,29 @@ func readDatabaseMessages(db *sql.DB, sessionID string) ([]Message, bool, error)
 		}
 
 		partRows, err := db.Query(`
-			SELECT data FROM part
+			SELECT octet_length(data),
+			       CASE WHEN octet_length(data) <= ? THEN data ELSE '' END
+			FROM part
 			WHERE message_id = ?
-			ORDER BY time_created, id`, id)
+			ORDER BY time_created, id`, maxRecordBytes, id)
 		if err != nil {
-			return nil, true, fmt.Errorf("failed to query opencode message parts: %w", err)
+			return true, fmt.Errorf("failed to query opencode message parts: %w", err)
 		}
 		var textParts []string
 		var nonTextParts []interface{}
+		var partBytes, omittedBytes int64
 		for partRows.Next() {
 			var rawPart string
-			if err := partRows.Scan(&rawPart); err != nil {
+			var partSize int64
+			if err := partRows.Scan(&partSize, &rawPart); err != nil {
 				partRows.Close()
-				return nil, true, fmt.Errorf("failed to read opencode message part: %w", err)
+				return true, fmt.Errorf("failed to read opencode message part: %w", err)
 			}
+			if partSize > maxRecordBytes || partBytes+partSize > maxPageBytes {
+				omittedBytes += partSize
+				continue
+			}
+			partBytes += partSize
 			var part map[string]interface{}
 			if json.Unmarshal([]byte(rawPart), &part) != nil {
 				continue
@@ -567,7 +578,7 @@ func readDatabaseMessages(db *sql.DB, sessionID string) ([]Message, bool, error)
 		}
 		if err := partRows.Err(); err != nil {
 			partRows.Close()
-			return nil, true, fmt.Errorf("failed to read opencode message parts: %w", err)
+			return true, fmt.Errorf("failed to read opencode message parts: %w", err)
 		}
 		partRows.Close()
 		message.Content = strings.Join(textParts, "\n")
@@ -577,12 +588,17 @@ func readDatabaseMessages(db *sql.DB, sessionID string) ([]Message, bool, error)
 		if len(nonTextParts) > 0 {
 			message.Metadata["parts"] = nonTextParts
 		}
-		messages = append(messages, message)
+		if omittedBytes > 0 {
+			message.Metadata["omitted_parts"] = fmt.Sprintf("%s of message parts omitted because they are too large", formatMB(omittedBytes))
+		}
+		if err := visit(message); err != nil {
+			return true, err
+		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, true, fmt.Errorf("failed to query opencode messages: %w", err)
+		return true, fmt.Errorf("failed to query opencode messages: %w", err)
 	}
-	return messages, true, nil
+	return true, nil
 }
 
 func stringValue(value interface{}) string {
@@ -605,19 +621,25 @@ func contentValue(value interface{}) string {
 	}
 }
 
-// readAllMessages reads all messages from a session directory
-func (o *OpencodeAdapter) readAllMessages(messageDir string) ([]Message, error) {
+// visitMessageFiles reads the messages in a legacy session directory one at a time.
+func (o *OpencodeAdapter) visitMessageFiles(messageDir string, visit func(Message) error) error {
 	files, err := filepath.Glob(filepath.Join(messageDir, "msg_*.json"))
 	if err != nil {
-		return nil, fmt.Errorf("failed to list message files: %w", err)
+		return fmt.Errorf("failed to list message files: %w", err)
 	}
 
 	// Sort by filename (contains timestamp)
 	sort.Strings(files)
 
-	var messages []Message
 	for _, file := range files {
-		data, err := os.ReadFile(file)
+		data, err := readFileUpTo(file, maxRecordBytes)
+		var tooLarge *fileTooLargeError
+		if errors.As(err, &tooLarge) {
+			if err := visit(omittedMessage("", time.Time{}, tooLarge.size, recordTooLargeReason())); err != nil {
+				return err
+			}
+			continue
+		}
 		if err != nil {
 			continue
 		}
@@ -654,10 +676,12 @@ func (o *OpencodeAdapter) readAllMessages(messageDir string) ([]Message, error) 
 			message.Metadata["tokens"] = msg.Tokens
 		}
 
-		messages = append(messages, message)
+		if err := visit(message); err != nil {
+			return err
+		}
 	}
 
-	return messages, nil
+	return nil
 }
 
 // SearchSessions searches opencode sessions for the given query
@@ -687,23 +711,14 @@ func (o *OpencodeAdapter) SearchSessions(projectPath, query string, limit int) (
 			continue
 		}
 
-		var messages []Message
-		foundInDatabase := false
-		if db != nil {
-			messages, foundInDatabase, err = readDatabaseMessages(db, session.ID)
-		}
-		if err == nil && !foundInDatabase {
-			messages, err = o.readLegacySessionMessages(session.ID)
-		}
+		found, err := anyMessageContains(query, func(visit func(Message) error) error {
+			return o.visitSessionIn(db, session.ID, visit)
+		})
 		if err != nil {
 			continue
 		}
-
-		for _, msg := range messages {
-			if strings.Contains(strings.ToLower(msg.Content), query) {
-				matches = append(matches, session)
-				break
-			}
+		if found {
+			matches = append(matches, session)
 		}
 
 		// Apply limit if we've found enough

@@ -136,13 +136,18 @@ func (m *MistralAdapter) ListSessions(projectPath string, limit int) ([]Session,
 
 // parseSessionMetadata extracts metadata from a Mistral Vibe session file.
 func (m *MistralAdapter) parseSessionMetadata(filePath string) (Session, error) {
-	data, err := os.ReadFile(filePath)
-	if err != nil {
-		return Session{}, fmt.Errorf("failed to read session file: %w", err)
-	}
-
 	var mistralSess mistralSession
-	if err := json.Unmarshal(data, &mistralSess); err != nil {
+	data, err := readFileUpTo(filePath, maxDocumentBytes)
+	notice := tooLargeNotice(err)
+	if notice != "" {
+		// List the session anyway, saying why it cannot be read.
+		head := documentHeadStrings(filePath)
+		mistralSess.Metadata.SessionID = head["metadata.session_id"]
+		mistralSess.Metadata.StartTime = head["metadata.start_time"]
+		mistralSess.Metadata.Environment.WorkingDirectory = head["metadata.environment.working_directory"]
+	} else if err != nil {
+		return Session{}, fmt.Errorf("failed to read session file: %w", err)
+	} else if err := json.Unmarshal(data, &mistralSess); err != nil {
 		return Session{}, fmt.Errorf("failed to parse session JSON: %w", err)
 	}
 
@@ -151,6 +156,8 @@ func (m *MistralAdapter) parseSessionMetadata(filePath string) (Session, error) 
 		Source:      "mistral",
 		ProjectPath: mistralSess.Metadata.Environment.WorkingDirectory,
 		FilePath:    filePath,
+
+		FirstMessage: notice,
 	}
 
 	// Parse timestamp from start_time
@@ -206,7 +213,10 @@ func (m *MistralAdapter) GetSession(sessionID string, page, pageSize int) ([]Mes
 
 	var sessionFile string
 	for _, file := range files {
-		data, err := os.ReadFile(file)
+		data, err := readFileUpTo(file, maxDocumentBytes)
+		if tooLargeNotice(err) != "" && documentHeadStrings(file)["metadata.session_id"] == sessionID {
+			return nil, err
+		}
 		if err != nil {
 			continue
 		}
@@ -232,23 +242,21 @@ func (m *MistralAdapter) GetSession(sessionID string, page, pageSize int) ([]Mes
 		return nil, err
 	}
 
-	// Apply pagination
-	start := page * pageSize
-	if start >= len(messages) {
-		return []Message{}, nil
-	}
+	return collectPage(page, pageSize, visitSlice(messages))
+}
 
-	end := start + pageSize
-	if end > len(messages) {
-		end = len(messages)
+// VisitMessages implements MessageVisitor.
+func (m *MistralAdapter) VisitMessages(session Session, visit func(Message) error) error {
+	messages, err := m.readAllMessages(session.FilePath)
+	if err != nil {
+		return err
 	}
-
-	return messages[start:end], nil
+	return visitSlice(messages)(visit)
 }
 
 // readAllMessages reads all messages from a Mistral Vibe session file.
 func (m *MistralAdapter) readAllMessages(filePath string) ([]Message, error) {
-	data, err := os.ReadFile(filePath)
+	data, err := readFileUpTo(filePath, maxDocumentBytes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read session file: %w", err)
 	}
@@ -375,7 +383,7 @@ func (m *MistralAdapter) SearchSessions(projectPath, query string, limit int) ([
 // parseSessionFull reads a session file and returns both metadata and raw session data.
 // This avoids reading the file twice when both are needed.
 func (m *MistralAdapter) parseSessionFull(filePath string) (Session, *mistralSession, error) {
-	data, err := os.ReadFile(filePath)
+	data, err := readFileUpTo(filePath, maxDocumentBytes)
 	if err != nil {
 		return Session{}, nil, fmt.Errorf("failed to read session file: %w", err)
 	}

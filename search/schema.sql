@@ -10,7 +10,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     last_indexed INTEGER NOT NULL,
     file_mtime INTEGER NOT NULL,  -- Track file modification time
     doc_length INTEGER DEFAULT 0,  -- Total tokens for BM25
-    content TEXT                    -- Full session content for snippet extraction
+    content TEXT,                   -- Session content for snippet extraction
+    content_truncated INTEGER NOT NULL DEFAULT 0  -- 1 if content is not the full session
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_source ON sessions(source);

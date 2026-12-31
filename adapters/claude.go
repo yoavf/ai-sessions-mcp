@@ -2,13 +2,15 @@ package adapters
 
 import (
 	"bufio"
-	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 // ClaudeAdapter implements SessionAdapter for Claude Code CLI sessions.
@@ -166,13 +168,11 @@ func (c *ClaudeAdapter) listAllSessions(claudeProjectsDir string, limit int) ([]
 // parseSessionMetadata extracts metadata from a Claude Code session file.
 // It reads the first few lines to get the summary and first user message.
 func (c *ClaudeAdapter) parseSessionMetadata(filePath, projectPath string) (Session, error) {
-	// Performance optimization: Quick pre-scan using fast byte search
-	// to detect if there are any user messages before doing expensive JSON parsing.
-	// This allows us to skip files with no user messages entirely.
-	fileData, err := os.ReadFile(filePath)
+	file, err := os.Open(filePath)
 	if err != nil {
 		return Session{}, fmt.Errorf("failed to read session file: %w", err)
 	}
+	defer file.Close()
 
 	var session Session
 	session.ID = strings.TrimSuffix(filepath.Base(filePath), ".jsonl")
@@ -188,7 +188,10 @@ func (c *ClaudeAdapter) parseSessionMetadata(filePath, projectPath string) (Sess
 	// Fast check: does this file contain ANY user messages?
 	// We look for `"type":"user"` which appears in user message entries.
 	// This is much faster than JSON parsing and allows us to skip empty sessions early.
-	hasUserMessages := bytes.Contains(fileData, []byte(`"type":"user"`))
+	hasUserMessages, err := readerContains(file, []byte(`"type":"user"`))
+	if err != nil {
+		return Session{}, fmt.Errorf("failed to read session file: %w", err)
+	}
 	if !hasUserMessages {
 		session.FirstMessage = "(Empty session)"
 		session.UserMessageCount = 0
@@ -196,7 +199,10 @@ func (c *ClaudeAdapter) parseSessionMetadata(filePath, projectPath string) (Sess
 	}
 
 	// File has user messages - do full JSON parse to get exact count and first message
-	scanner := bufio.NewScanner(bytes.NewReader(fileData))
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return Session{}, fmt.Errorf("failed to read session file: %w", err)
+	}
+	scanner := bufio.NewScanner(file)
 	foundFirstMessage := false
 	userMessageCount := 0
 	projectPathFromLog := ""
@@ -386,85 +392,93 @@ func (c *ClaudeAdapter) GetSession(sessionID string, page, pageSize int) ([]Mess
 		return nil, fmt.Errorf("session not found: %s", sessionID)
 	}
 
-	// Read all messages from the file
-	messages, err := c.readAllMessages(sessionFile)
-	if err != nil {
-		return nil, err
-	}
-
-	// Apply pagination
-	start := page * pageSize
-	if start >= len(messages) {
-		return []Message{}, nil
-	}
-
-	end := start + pageSize
-	if end > len(messages) {
-		end = len(messages)
-	}
-
-	return messages[start:end], nil
+	return collectPage(page, pageSize, func(visit func(Message) error) error {
+		return c.visitTranscript(sessionFile, visit)
+	})
 }
 
-// readAllMessages reads all messages from a Claude Code session file.
-func (c *ClaudeAdapter) readAllMessages(filePath string) ([]Message, error) {
-	file, err := os.Open(filePath)
+// VisitMessages implements MessageVisitor.
+func (c *ClaudeAdapter) VisitMessages(session Session, visit func(Message) error) error {
+	return c.visitTranscript(session.FilePath, visit)
+}
+
+// visitTranscript reads the messages of a Claude Code session file one at a time.
+func (c *ClaudeAdapter) visitTranscript(filePath string, visit func(Message) error) error {
+	file, content, _, err := openSnapshot(filePath, 0)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open session file: %w", err)
+		return fmt.Errorf("failed to open session file: %w", err)
 	}
 	defer file.Close()
 
-	var messages []Message
-	scanner := bufio.NewScanner(file)
-
-	// Increase buffer size for large messages
-	buf := make([]byte, 0, 1024*1024) // 1MB buffer
-	scanner.Buffer(buf, 10*1024*1024) // Max 10MB per line
-
-	for scanner.Scan() {
-		var msg claudeMessage
-		if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
-			continue // Skip malformed lines
+	reader := newJSONLReader(content, func(head []byte) bool {
+		h := parseRecordHead(head, "message")
+		return !h.Sidechain && (h.Type == "" || h.Type == "user" || h.Type == "assistant")
+	})
+	for {
+		record, err := reader.next()
+		if errors.Is(err, io.EOF) {
+			return nil
 		}
-
-		// Only process user and assistant messages
-		if msg.Type != "user" && msg.Type != "assistant" {
+		if err != nil {
+			return fmt.Errorf("error reading session file: %w", err)
+		}
+		message, ok := parseClaudeMessage(record)
+		if !ok {
 			continue
 		}
-
-		// Skip sidechain messages
-		if msg.IsSidechain {
-			continue
+		if err := visit(message); err != nil {
+			return err
 		}
+	}
+}
 
-		// Handle both old and new message formats
-		content := msg.Content
-		role := msg.Type
-		if msg.Message != nil {
-			content = msg.Message.Content
-			role = msg.Message.Role
+// parseClaudeMessage converts a transcript record, reporting false if it is not
+// a message to show.
+func parseClaudeMessage(record jsonlRecord) (Message, bool) {
+	if record.tooLarge {
+		head := parseRecordHead(record.data, "message")
+		role := head.NestedRole
+		if role == "" {
+			role = head.Type
 		}
-
-		message := Message{
-			Role:     role,
-			Content:  contentToString(content),
-			Metadata: make(map[string]interface{}),
-		}
-
-		// Add any additional metadata
-		if role == "assistant" {
-			// Preserve structured content for tool calls, thinking blocks, etc.
-			message.Metadata["raw_content"] = content
-		}
-
-		messages = append(messages, message)
+		return omittedMessage(role, time.Time{}, record.size, recordTooLargeReason()), true
 	}
 
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("error reading session file: %w", err)
+	var msg claudeMessage
+	if err := json.Unmarshal(record.data, &msg); err != nil {
+		return Message{}, false // Skip malformed lines
 	}
 
-	return messages, nil
+	// Only process user and assistant messages
+	if msg.Type != "user" && msg.Type != "assistant" {
+		return Message{}, false
+	}
+
+	// Skip sidechain messages
+	if msg.IsSidechain {
+		return Message{}, false
+	}
+
+	// Handle both old and new message formats
+	content := msg.Content
+	role := msg.Type
+	if msg.Message != nil {
+		content = msg.Message.Content
+		role = msg.Message.Role
+	}
+
+	message := Message{
+		Role:     role,
+		Content:  contentToString(content),
+		Metadata: make(map[string]interface{}),
+	}
+
+	// Add any additional metadata
+	if role == "assistant" {
+		// Preserve structured content for tool calls, thinking blocks, etc.
+		message.Metadata["raw_content"] = content
+	}
+	return message, true
 }
 
 // contentToString converts various content formats to a plain string.
@@ -515,16 +529,14 @@ func (c *ClaudeAdapter) SearchSessions(projectPath, query string, limit int) ([]
 		}
 
 		// Search through full session content
-		messages, err := c.readAllMessages(session.FilePath)
+		found, err := anyMessageContains(query, func(visit func(Message) error) error {
+			return c.visitTranscript(session.FilePath, visit)
+		})
 		if err != nil {
 			continue
 		}
-
-		for _, msg := range messages {
-			if strings.Contains(strings.ToLower(msg.Content), query) {
-				matches = append(matches, session)
-				break
-			}
+		if found {
+			matches = append(matches, session)
 		}
 
 		// Apply limit if we've found enough

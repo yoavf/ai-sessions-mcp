@@ -358,16 +358,16 @@ func TestSessionContentIsLimited(t *testing.T) {
 		{3, "fir", true},
 	} {
 		maxIndexedBytes = tc.limit
-		content, partial, err := sessionContent(context.Background(), adapter, session)
-		if err != nil || content != tc.want || partial != tc.partial {
-			t.Errorf("limit %d: got %q, %v, %v; want %q, %v", tc.limit, content, partial, err, tc.want, tc.partial)
+		text, err := sessionText(context.Background(), adapter, session)
+		if err != nil || text.Content != tc.want || text.Partial != tc.partial {
+			t.Errorf("limit %d: got %q, %v, %v; want %q, %v", tc.limit, text.Content, text.Partial, err, tc.want, tc.partial)
 		}
 	}
 
 	// Adapters that cannot stream give the same text.
 	maxIndexedBytes = 1 << 20
-	if content, partial, err := sessionContent(context.Background(), adapter.stubAdapter, session); err != nil || partial || content != full {
-		t.Errorf("without streaming: got %q, %v, %v", content, partial, err)
+	if text, err := sessionText(context.Background(), adapter.stubAdapter, session); err != nil || text.Partial || text.Content != full {
+		t.Errorf("without streaming: got %q, %v, %v", text.Content, text.Partial, err)
 	}
 }
 

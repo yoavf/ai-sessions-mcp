@@ -3,9 +3,7 @@ package adapters
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -327,59 +325,87 @@ func (c *CodexAdapter) GetSession(sessionID string, page, pageSize int) ([]Messa
 	}
 
 	return collectPage(page, pageSize, func(visit func(Message) error) error {
-		return c.visitSession(files[i], visit)
+		_, err := c.visitSession(files[i], nil, visit)
+		return err
 	})
 }
 
 // VisitMessages implements MessageVisitor.
 func (c *CodexAdapter) VisitMessages(session Session, visit func(Message) error) error {
-	return c.visitSession(session.FilePath, visit)
+	_, err := c.visitSession(session.FilePath, nil, visit)
+	return err
+}
+
+// VisitMessagesFrom implements MessageResumer.
+func (c *CodexAdapter) VisitMessagesFrom(session Session, mark ReadMark, visit func(Message) error) (ReadMark, error) {
+	return c.visitSession(session.FilePath, mark, visit)
+}
+
+// codexMark is a position in the newest rollout of a session.
+type codexMark struct {
+	History string // identifies the rollouts of the session
+	fileMark
 }
 
 // visitSession reads the messages of the session whose newest rollout is given,
-// one at a time and across all of its parts.
-func (c *CodexAdapter) visitSession(current string, visit func(Message) error) error {
+// one at a time and across all of its parts, or only those that follow mark.
+func (c *CodexAdapter) visitSession(current string, mark ReadMark, visit func(Message) error) (ReadMark, error) {
 	parts, complete := c.sessionParts(context.Background(), current)
-	if !complete {
-		if err := visit(missingHistoryMessage()); err != nil {
-			return err
+	next := codexMark{History: historyID(parts, complete)}
+	earlier, newest := parts[:len(parts)-1], parts[len(parts)-1]
+	var from fileMark
+	if len(mark) > 0 {
+		var previous codexMark
+		if json.Unmarshal(mark, &previous) != nil || previous.History != next.History {
+			return nil, ErrCannotResume
+		}
+		from = previous.fileMark
+	} else {
+		if !complete {
+			if err := visit(missingHistoryMessage()); err != nil {
+				return nil, err
+			}
+		}
+		for _, part := range earlier {
+			if _, _, err := c.visitRollout(part, fileMark{}, visit); err != nil {
+				return nil, err
+			}
 		}
 	}
-	for _, part := range parts {
-		if err := c.visitRollout(part, visit); err != nil {
-			return err
-		}
+
+	var resumable bool
+	var err error
+	if next.fileMark, resumable, err = c.visitRollout(newest, from, visit); !resumable {
+		return nil, err
 	}
-	return nil
+	return encodeMark(next), err
 }
 
-// visitRollout reads the messages in part of a Codex rollout one at a time.
-func (c *CodexAdapter) visitRollout(part rolloutPart, visit func(Message) error) error {
-	content, err := part.open(0)
+// visitRollout reads the messages in part of a Codex rollout one at a time,
+// starting at from. It returns where it stopped, and whether it is possible to
+// continue from there.
+func (c *CodexAdapter) visitRollout(part rolloutPart, from fileMark, visit func(Message) error) (next fileMark, resumable bool, err error) {
+	if from.Offset > 0 && isCompressed(part.path) {
+		return fileMark{}, false, ErrCannotResume // Never appended to
+	}
+	content, err := part.open(from.Offset)
 	if err != nil {
-		return fmt.Errorf("failed to open rollout file: %w", err)
+		return fileMark{}, false, fmt.Errorf("failed to open rollout file: %w", err)
 	}
 	defer content.Close()
+	if from.Offset > 0 && (content.plain == nil || !from.matches(content.plain, content.info)) {
+		return fileMark{}, false, ErrCannotResume
+	}
 
 	reader := newJSONLReader(content, func(head []byte) bool {
 		return isCodexMessage(parseRecordHead(head, "payload"))
 	})
-	for {
-		record, err := reader.next()
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("error reading rollout file: %w", err)
-		}
-		message, ok := c.parseMessage(record)
-		if !ok {
-			continue
-		}
-		if err := visit(message); err != nil {
-			return err
-		}
+	resumable, err = visitRecords(reader, c.parseMessage, visit)
+	if !resumable || content.plain == nil {
+		return fileMark{}, false, err
 	}
+	next, markErr := newFileMark(content.plain, from.Offset+reader.offset)
+	return next, markErr == nil, err
 }
 
 // parseMessage converts a rollout record, reporting false if it is not a

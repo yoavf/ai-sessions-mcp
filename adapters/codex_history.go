@@ -2,8 +2,10 @@ package adapters
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"math"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -126,4 +128,23 @@ func (c *CodexAdapter) sessionParts(ctx context.Context, current string) (parts 
 	}
 	slices.Reverse(parts)
 	return parts, complete
+}
+
+// historyID identifies the rollouts that make up a session and what each adds
+// to it, whether or not they were moved or compressed since. Earlier rollouts
+// do not change anymore, so another modification time means another file.
+func historyID(parts []rolloutPart, complete bool) string {
+	id := fmt.Sprintf("complete=%t", complete)
+	for i, part := range parts {
+		id += "/" + rolloutName(part.path)
+		if i == len(parts)-1 {
+			break
+		}
+		var modTime int64
+		if stat, err := os.Stat(part.path); err == nil {
+			modTime = stat.ModTime().UnixNano()
+		}
+		id += fmt.Sprintf(":%d:%d", part.end, modTime)
+	}
+	return id
 }

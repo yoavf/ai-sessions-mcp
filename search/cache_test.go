@@ -271,7 +271,7 @@ func TestCacheUpgradesOlderDatabaseAndMarksPartialSessions(t *testing.T) {
 	}
 	defer cache.Close()
 	session.ID = "large"
-	if err := cache.IndexPartialSession(session, "keyword from now"); err != nil {
+	if err := cache.IndexText(session, IndexedText{Content: "keyword from now", Partial: true}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -284,4 +284,68 @@ func TestCacheUpgradesOlderDatabaseAndMarksPartialSessions(t *testing.T) {
 			t.Errorf("session %q: Partial = %v, want %v", result.Session.ID, result.Partial, want)
 		}
 	}
+}
+
+func TestCacheUpgradeStartsOver(t *testing.T) {
+	dir := t.TempDir()
+	dbPath, filePath := filepath.Join(dir, "cache.db"), filepath.Join(dir, "session.jsonl")
+	if err := os.WriteFile(filePath, []byte("test"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	session := adapters.Session{ID: "s", Source: "codex", FirstMessage: "first", Timestamp: time.Now(), FilePath: filePath}
+	open := func() *Cache {
+		t.Helper()
+		cache, err := NewCache(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cache
+	}
+	requireIndexed := func(cache *Cache, session adapters.Session, want bool) IndexedText {
+		t.Helper()
+		text, ok, err := cache.Indexed(session)
+		if err != nil || ok != want {
+			t.Fatalf("Indexed = %v, %v; want %v", ok, err, want)
+		}
+		return text
+	}
+
+	// A database as created before sessions could be extended.
+	cache := open()
+	if err := cache.IndexSession(session, "first keyword"); err != nil {
+		t.Fatal(err)
+	}
+	for _, column := range []string{"read_mark", "content_full"} {
+		if _, err := cache.db.Exec("ALTER TABLE sessions DROP COLUMN " + column); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cache.Close()
+	cache = open()
+	defer cache.Close()
+	requireIndexed(cache, session, false)
+	if results, err := cache.Search("keyword", "", "", 0); err != nil || len(results) != 1 {
+		t.Fatalf("the upgrade lost the index: %+v, %v", results, err)
+	}
+
+	text := IndexedText{Content: "first keyword", Partial: true, Mark: adapters.ReadMark("mark")}
+	if err := cache.IndexText(session, text); err != nil {
+		t.Fatal(err)
+	}
+	if got := requireIndexed(cache, session, true); got.Content != text.Content || !got.Partial || got.Full || string(got.Mark) != "mark" {
+		t.Errorf("got %+v, want %+v", got, text)
+	}
+	other := session
+	other.FirstMessage = "another"
+	requireIndexed(cache, other, false)
+	if err := cache.ExtendText(session, text, IndexedText{Content: "something else"}); err == nil {
+		t.Error("text that does not extend the indexed one was accepted")
+	}
+
+	// An older server replaces the row without knowing the new columns.
+	if _, err := cache.db.Exec(`INSERT OR REPLACE INTO sessions (id, source, project_path, file_path, first_message, summary, timestamp, last_indexed, file_mtime, content)
+		VALUES ('s', 'codex', '', ?, 'first', '', 0, 0, 0, 'first')`, filePath); err != nil {
+		t.Fatal(err)
+	}
+	requireIndexed(cache, session, false)
 }

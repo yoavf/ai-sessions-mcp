@@ -51,9 +51,15 @@ func NewCache(dbPath string) (*Cache, error) {
 		db.Close()
 		return nil, fmt.Errorf("failed to initialize schema: %w", err)
 	}
-	if err := addTruncatedColumn(db); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("failed to update schema: %w", err)
+	for _, column := range [][2]string{
+		{"content_truncated", "INTEGER NOT NULL DEFAULT 0"},
+		{"content_full", "INTEGER NOT NULL DEFAULT 0"},
+		{"read_mark", "BLOB"},
+	} {
+		if err := addSessionsColumn(db, column[0], column[1]); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("failed to update schema: %w", err)
+		}
 	}
 	if err := expireSplitCodexSessions(db); err != nil {
 		db.Close()
@@ -63,17 +69,19 @@ func NewCache(dbPath string) (*Cache, error) {
 	return &Cache{db: db}, nil
 }
 
-// addTruncatedColumn upgrades a database created before content_truncated.
-func addTruncatedColumn(db *sql.DB) error {
+// addSessionsColumn upgrades a database created before a column was added.
+// Older servers can still use it: they replace whole rows, which resets the
+// columns they do not know, so that the session is then read from the start.
+func addSessionsColumn(db *sql.DB, name, definition string) error {
 	hasColumn := func() (bool, error) {
 		var count int
-		err := db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = 'content_truncated'").Scan(&count)
+		err := db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = ?", name).Scan(&count)
 		return count > 0, err
 	}
 	if exists, err := hasColumn(); err != nil || exists {
 		return err
 	}
-	_, alterErr := db.Exec("ALTER TABLE sessions ADD COLUMN content_truncated INTEGER NOT NULL DEFAULT 0")
+	_, alterErr := db.Exec("ALTER TABLE sessions ADD COLUMN " + name + " " + definition)
 	if alterErr == nil {
 		return nil
 	}
@@ -112,18 +120,22 @@ func (c *Cache) Close() error {
 	return c.db.Close()
 }
 
+// IndexedText is what the index holds of a session.
+type IndexedText struct {
+	Content string
+	Partial bool // some of the session was left out; search results say so
+	Full    bool // the size limit was reached, so nothing more can be added
+	// Mark says where to continue reading. Empty if that is not possible.
+	Mark adapters.ReadMark
+}
+
 // IndexSession indexes a session for searching
 func (c *Cache) IndexSession(session adapters.Session, content string) error {
-	return c.indexSession(session, content, false)
+	return c.IndexText(session, IndexedText{Content: content})
 }
 
-// IndexPartialSession indexes a session whose content had to be cut short.
-// Search results for it say so.
-func (c *Cache) IndexPartialSession(session adapters.Session, content string) error {
-	return c.indexSession(session, content, true)
-}
-
-func (c *Cache) indexSession(session adapters.Session, content string, truncated bool) error {
+// IndexText indexes a session, replacing what the index had of it.
+func (c *Cache) IndexText(session adapters.Session, text IndexedText) error {
 	tx, err := c.db.Begin()
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
@@ -131,7 +143,7 @@ func (c *Cache) indexSession(session adapters.Session, content string, truncated
 	defer tx.Rollback()
 
 	// Tokenize content
-	termFreqs, docLength := countTerms(content)
+	termFreqs, docLength := countTerms(text.Content)
 
 	// Get file modification time
 	fileInfo, err := os.Stat(session.FilePath)
@@ -142,11 +154,11 @@ func (c *Cache) indexSession(session adapters.Session, content string, truncated
 	// Insert or update session metadata with content
 	_, err = tx.Exec(`
 		INSERT OR REPLACE INTO sessions
-		(id, source, project_path, file_path, first_message, summary, timestamp, last_indexed, file_mtime, doc_length, content, content_truncated)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		(id, source, project_path, file_path, first_message, summary, timestamp, last_indexed, file_mtime, doc_length, content, content_truncated, content_full, read_mark)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, session.ID, session.Source, session.ProjectPath, session.FilePath,
 		session.FirstMessage, session.Summary, session.Timestamp.Unix(),
-		time.Now().Unix(), fileInfo.ModTime().Unix(), docLength, content, truncated)
+		time.Now().Unix(), fileInfo.ModTime().Unix(), docLength, text.Content, text.Partial, text.Full, markValue(text.Mark))
 
 	if err != nil {
 		return fmt.Errorf("failed to insert session: %w", err)
@@ -156,18 +168,8 @@ func (c *Cache) indexSession(session adapters.Session, content string, truncated
 	if _, err = tx.Exec("DELETE FROM term_index WHERE session_id = ?", session.ID); err != nil {
 		return fmt.Errorf("failed to delete old term index: %w", err)
 	}
-
-	// Insert new term index entries
-	stmt, err := tx.Prepare("INSERT INTO term_index (term, session_id, term_frequency) VALUES (?, ?, ?)")
-	if err != nil {
-		return fmt.Errorf("failed to prepare statement: %w", err)
-	}
-	defer stmt.Close()
-
-	for term, freq := range termFreqs {
-		if _, err = stmt.Exec(term, session.ID, freq); err != nil {
-			return fmt.Errorf("failed to insert term: %w", err)
-		}
+	if err := addTerms(tx, session.ID, termFreqs); err != nil {
+		return err
 	}
 
 	// Update global stats
@@ -175,6 +177,100 @@ func (c *Cache) indexSession(session adapters.Session, content string, truncated
 		return fmt.Errorf("failed to update stats: %w", err)
 	}
 
+	return tx.Commit()
+}
+
+// markValue returns a mark as it is stored, NULL when it is empty.
+func markValue(mark adapters.ReadMark) any {
+	if len(mark) == 0 {
+		return nil
+	}
+	return []byte(mark)
+}
+
+// addTerms adds to the frequencies of a session's terms.
+func addTerms(tx *sql.Tx, sessionID string, termFreqs map[string]int) error {
+	stmt, err := tx.Prepare(`INSERT INTO term_index (term, session_id, term_frequency) VALUES (?, ?, ?)
+		ON CONFLICT (term, session_id) DO UPDATE SET term_frequency = term_frequency + excluded.term_frequency`)
+	if err != nil {
+		return fmt.Errorf("failed to prepare statement: %w", err)
+	}
+	defer stmt.Close()
+
+	for term, freq := range termFreqs {
+		if _, err = stmt.Exec(term, sessionID, freq); err != nil {
+			return fmt.Errorf("failed to insert term: %w", err)
+		}
+	}
+	return nil
+}
+
+// Indexed returns what the index holds of a session, if more can be added to
+// it. It reports false if the session has to be indexed from the start.
+func (c *Cache) Indexed(session adapters.Session) (IndexedText, bool, error) {
+	var text IndexedText
+	var firstMessage, summary string
+	var mark []byte
+	err := c.db.QueryRow(`SELECT content, content_truncated, content_full, read_mark, first_message, summary
+		FROM sessions WHERE id = ? AND source = ? AND read_mark IS NOT NULL`, session.ID, session.Source).
+		Scan(&text.Content, &text.Partial, &text.Full, &mark, &firstMessage, &summary)
+	if err == sql.ErrNoRows {
+		return IndexedText{}, false, nil
+	}
+	if err != nil {
+		return IndexedText{}, false, fmt.Errorf("failed to read indexed session: %w", err)
+	}
+	// The indexed text starts with these
+	if firstMessage != session.FirstMessage || summary != session.Summary {
+		return IndexedText{}, false, nil
+	}
+	text.Mark = mark
+	return text, true, nil
+}
+
+// ExtendText replaces previous, as returned by Indexed, by a longer text of the
+// same session. The added part must not continue the last word of the previous
+// one. If another process changed the session since, its version is kept.
+func (c *Cache) ExtendText(session adapters.Session, previous, text IndexedText) error {
+	added, ok := strings.CutPrefix(text.Content, previous.Content)
+	if !ok {
+		return fmt.Errorf("the new text of session %s does not extend the indexed one", session.ID)
+	}
+	fileInfo, err := os.Stat(session.FilePath)
+	if err != nil {
+		return fmt.Errorf("failed to stat file: %w", err)
+	}
+
+	tx, err := c.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	// Comparing the mark keeps two processes from adding the same text twice.
+	result, err := tx.Exec(`UPDATE sessions SET project_path = ?, file_path = ?, timestamp = ?, last_indexed = ?,
+		file_mtime = ?, content_truncated = ?, content_full = ?, read_mark = ? WHERE id = ? AND read_mark = ?`,
+		session.ProjectPath, session.FilePath, session.Timestamp.Unix(), time.Now().Unix(),
+		fileInfo.ModTime().Unix(), text.Partial, text.Full, markValue(text.Mark), session.ID, []byte(previous.Mark))
+	if err != nil {
+		return fmt.Errorf("failed to update session: %w", err)
+	}
+	if updated, err := result.RowsAffected(); err != nil || updated == 0 {
+		return err
+	}
+
+	if added != "" {
+		termFreqs, length := countTerms(added)
+		if _, err := tx.Exec("UPDATE sessions SET content = ?, doc_length = doc_length + ? WHERE id = ?", text.Content, length, session.ID); err != nil {
+			return fmt.Errorf("failed to update session text: %w", err)
+		}
+		if err := addTerms(tx, session.ID, termFreqs); err != nil {
+			return err
+		}
+		if err := c.updateStats(tx); err != nil {
+			return fmt.Errorf("failed to update stats: %w", err)
+		}
+	}
 	return tx.Commit()
 }
 

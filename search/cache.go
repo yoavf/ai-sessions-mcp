@@ -1,8 +1,10 @@
 package search
 
 import (
+	"context"
 	"database/sql"
 	_ "embed"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,7 +14,8 @@ import (
 	"time"
 
 	"github.com/yoavf/ai-sessions-mcp/adapters"
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 //go:embed schema.sql
@@ -30,89 +33,136 @@ func NewCache(dbPath string) (*Cache, error) {
 		return nil, fmt.Errorf("failed to create cache directory: %w", err)
 	}
 
-	db, err := sql.Open("sqlite", dbPath)
+	// Wait for locks held by other servers. Set here, it applies to every
+	// connection that is opened and before anything else is run on it.
+	db, err := sql.Open("sqlite", dbPath+"?_busy_timeout=5000")
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database: %w", err)
 	}
-
-	// Enable WAL mode for better concurrent read performance
-	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
+	if err := prepareDatabase(db); err != nil {
 		db.Close()
-		return nil, fmt.Errorf("failed to enable WAL mode: %w", err)
+		return nil, err
 	}
-	// Avoid immediate SQLITE_BUSY errors under contention
-	if _, err := db.Exec("PRAGMA busy_timeout=5000"); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("failed to set busy timeout: %w", err)
+	return &Cache{db: db}, nil
+}
+
+// schemaVersion is stored in the database once it is up to date. Increase it
+// whenever setUpSchema changes. Versions up to 1.7.0 left it at 0.
+const schemaVersion = 2
+
+// prepareTimeout limits how long a server waits to start while others are
+// using the database.
+const prepareTimeout = 30 * time.Second
+
+// prepareDatabase brings the database up to date. SQLite does not wait for
+// every kind of lock, so it tries again while other servers are in the way.
+func prepareDatabase(db *sql.DB) error {
+	deadline := time.Now().Add(prepareTimeout)
+	for {
+		err := tryPrepareDatabase(db)
+		var sqliteErr *sqlite.Error
+		if !errors.As(err, &sqliteErr) || sqliteErr.Code()&0xff != sqlite3.SQLITE_BUSY || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// tryPrepareDatabase only writes if something has to change: another server can
+// hold the write lock for a long time while it indexes a large session, which
+// must not keep this one from starting.
+func tryPrepareDatabase(db *sql.DB) error {
+	// WAL mode, which is kept in the file, allows reading during writes
+	var journalMode string
+	if err := db.QueryRow("PRAGMA journal_mode").Scan(&journalMode); err != nil {
+		return fmt.Errorf("failed to read journal mode: %w", err)
+	}
+	if journalMode != "wal" {
+		if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
+			return fmt.Errorf("failed to enable WAL mode: %w", err)
+		}
 	}
 
-	// Initialize schema
-	if _, err := db.Exec(schemaSQL); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("failed to initialize schema: %w", err)
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to open database: %w", err)
+	}
+	defer conn.Close()
+	if version, err := readSchemaVersion(ctx, conn); err != nil || version >= schemaVersion {
+		return err
+	}
+
+	// Take the write lock first, so that only one server makes the changes
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return fmt.Errorf("failed to lock database: %w", err)
+	}
+	defer conn.ExecContext(ctx, "ROLLBACK") // Does nothing after the commit
+	version, err := readSchemaVersion(ctx, conn)
+	if err != nil || version >= schemaVersion {
+		return err
+	}
+	if err := setUpSchema(ctx, conn, version); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return fmt.Errorf("failed to save schema: %w", err)
+	}
+	return nil
+}
+
+func readSchemaVersion(ctx context.Context, conn *sql.Conn) (version int, err error) {
+	if err := conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return 0, fmt.Errorf("failed to read schema version: %w", err)
+	}
+	return version, nil
+}
+
+// setUpSchema creates the tables, or upgrades those of an older version.
+func setUpSchema(ctx context.Context, conn *sql.Conn, version int) error {
+	if _, err := conn.ExecContext(ctx, schemaSQL); err != nil {
+		return fmt.Errorf("failed to initialize schema: %w", err)
 	}
 	for _, column := range [][2]string{
 		{"content_truncated", "INTEGER NOT NULL DEFAULT 0"},
 		{"content_full", "INTEGER NOT NULL DEFAULT 0"},
 		{"read_mark", "BLOB"},
 	} {
-		if err := addSessionsColumn(db, column[0], column[1]); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("failed to update schema: %w", err)
+		if err := addSessionsColumn(ctx, conn, column[0], column[1]); err != nil {
+			return fmt.Errorf("failed to update schema: %w", err)
 		}
 	}
-	if err := expireSplitCodexSessions(db); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("failed to update index: %w", err)
+	if version < 1 {
+		if err := expireSplitCodexSessions(ctx, conn); err != nil {
+			return fmt.Errorf("failed to update index: %w", err)
+		}
 	}
-
-	return &Cache{db: db}, nil
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
+		return fmt.Errorf("failed to store schema version: %w", err)
+	}
+	return nil
 }
 
 // addSessionsColumn upgrades a database created before a column was added.
 // Older servers can still use it: they replace whole rows, which resets the
 // columns they do not know, so that the session is then read from the start.
-func addSessionsColumn(db *sql.DB, name, definition string) error {
-	hasColumn := func() (bool, error) {
-		var count int
-		err := db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = ?", name).Scan(&count)
-		return count > 0, err
-	}
-	if exists, err := hasColumn(); err != nil || exists {
+func addSessionsColumn(ctx context.Context, conn *sql.Conn, name, definition string) error {
+	var count int
+	err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = ?", name).Scan(&count)
+	if err != nil || count > 0 {
 		return err
 	}
-	_, alterErr := db.Exec("ALTER TABLE sessions ADD COLUMN " + name + " " + definition)
-	if alterErr == nil {
-		return nil
-	}
-	// Another server process may have added it at the same moment.
-	if exists, err := hasColumn(); err == nil && exists {
-		return nil
-	}
-	return alterErr
+	_, err = conn.ExecContext(ctx, "ALTER TABLE sessions ADD COLUMN "+name+" "+definition)
+	return err
 }
 
-// expireSplitCodexSessions marks for reindexing, once, the Codex sessions that
+// expireSplitCodexSessions marks for reindexing the Codex sessions that
 // continue in a second file (rollout-<time>-<session>_<rollout>.jsonl). Before
 // version 1 of the index, only the text of one of the files was indexed.
-func expireSplitCodexSessions(db *sql.DB) error {
-	var version int
-	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version >= 1 {
-		return err
-	}
-	tx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(`UPDATE sessions SET file_mtime = 0
-		WHERE source = 'codex' AND file_path LIKE '%rollout-%\_%' ESCAPE '\'`); err != nil {
-		return err
-	}
-	if _, err := tx.Exec("PRAGMA user_version = 1"); err != nil {
-		return err
-	}
-	return tx.Commit()
+func expireSplitCodexSessions(ctx context.Context, conn *sql.Conn) error {
+	_, err := conn.ExecContext(ctx, `UPDATE sessions SET file_mtime = 0
+		WHERE source = 'codex' AND file_path LIKE '%rollout-%\_%' ESCAPE '\'`)
+	return err
 }
 
 // Close closes the database connection

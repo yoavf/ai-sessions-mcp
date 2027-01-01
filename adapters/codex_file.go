@@ -86,21 +86,3 @@ func (r *rolloutContent) Close() error {
 	r.close()
 	return nil
 }
-
-// ReadSessionFile returns the text of a session file, uncompressed. It reports
-// false, and reads no further, if that is larger than limit bytes.
-func ReadSessionFile(path string, limit int64) (data []byte, ok bool, err error) {
-	content, err := openRolloutFile(path, 0)
-	if err != nil {
-		return nil, false, err
-	}
-	defer content.Close()
-	data, err = io.ReadAll(io.LimitReader(content, limit+1))
-	if err != nil {
-		return nil, false, err
-	}
-	if int64(len(data)) > limit {
-		return nil, false, nil
-	}
-	return data, true, nil
-}

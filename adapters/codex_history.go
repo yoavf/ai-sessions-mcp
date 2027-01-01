@@ -1,7 +1,7 @@
 package adapters
 
 import (
-	"encoding/json"
+	"context"
 	"io"
 	"math"
 	"path/filepath"
@@ -73,11 +73,11 @@ func (c *CodexAdapter) rolloutFiles() []string {
 }
 
 // currentRollouts returns the newest rollout of each session.
-func (c *CodexAdapter) currentRollouts(files []string) []string {
+func (c *CodexAdapter) currentRollouts(ctx context.Context, files []string) []string {
 	var current []string
 	index := make(map[string]int)
 	for _, file := range files {
-		header, err := c.readHeader(file)
+		header, err := c.readHeader(ctx, file)
 		if err != nil {
 			current = append(current, file) // Nothing to group it by
 			continue
@@ -96,9 +96,9 @@ func (c *CodexAdapter) currentRollouts(files []string) []string {
 // sessionParts returns the parts that make up the session whose newest rollout
 // is given, oldest first. It reports false if an earlier part cannot be found.
 // History a fork shares with the session it came from is not included.
-func (c *CodexAdapter) sessionParts(current string) (parts []rolloutPart, complete bool) {
+func (c *CodexAdapter) sessionParts(ctx context.Context, current string) (parts []rolloutPart, complete bool) {
 	parts = []rolloutPart{{path: current, end: wholeRollout}}
-	header, err := c.readHeader(current)
+	header, err := c.readHeader(ctx, current)
 	if err != nil || header.HistoryBase == nil {
 		return parts, true
 	}
@@ -112,7 +112,7 @@ func (c *CodexAdapter) sessionParts(current string) (parts []rolloutPart, comple
 			complete = header.ForkedFrom != "" && base.RolloutID != header.ID
 			break
 		}
-		earlier, err := c.readHeader(files[i])
+		earlier, err := c.readHeader(ctx, files[i])
 		if err != nil || slices.Contains(seen, plainRolloutPath(files[i])) {
 			complete = false
 			break
@@ -126,46 +126,4 @@ func (c *CodexAdapter) sessionParts(current string) (parts []rolloutPart, comple
 	}
 	slices.Reverse(parts)
 	return parts, complete
-}
-
-// readHeader returns a rollout's metadata, normally from its first line. It
-// never changes, so it is read only once.
-func (c *CodexAdapter) readHeader(path string) (rolloutHeader, error) {
-	key := plainRolloutPath(path)
-	c.headerMu.Lock()
-	header, ok := c.headers[key]
-	c.headerMu.Unlock()
-	if ok {
-		return header, nil
-	}
-
-	content, err := openRollout(path, 0)
-	if err != nil {
-		return rolloutHeader{}, err
-	}
-	defer content.Close()
-	reader := newJSONLReader(content, func(head []byte) bool {
-		h := parseRecordHead(head, "payload")
-		return h.Type == "" || h.Type == "session_meta"
-	})
-	for {
-		record, err := reader.next()
-		if err != nil {
-			return rolloutHeader{}, err
-		}
-		var entry struct {
-			Type    string        `json:"type"`
-			Payload rolloutHeader `json:"payload"`
-		}
-		if record.tooLarge || json.Unmarshal(record.data, &entry) != nil || entry.Type != "session_meta" || entry.Payload.ID == "" {
-			continue
-		}
-		c.headerMu.Lock()
-		defer c.headerMu.Unlock()
-		if c.headers == nil {
-			c.headers = make(map[string]rolloutHeader)
-		}
-		c.headers[key] = entry.Payload
-		return entry.Payload, nil
-	}
 }

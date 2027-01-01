@@ -176,7 +176,7 @@ func (c *ClaudeAdapter) listAllSessions(claudeProjectsDir string, limit int) ([]
 // maxRecordBytes are left out of these; GetSession reports them as omitted
 // messages. projectPath is used if the file does not name its project.
 func (c *ClaudeAdapter) parseSessionMetadata(filePath, projectPath string) (Session, error) {
-	info, stat, err := c.scans.get(filePath)
+	info, stat, err := c.scanSession(filePath)
 	if err != nil {
 		return Session{}, fmt.Errorf("failed to read session file: %w", err)
 	}

@@ -1,6 +1,7 @@
 package adapters
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +11,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -21,24 +21,10 @@ import (
 type CodexAdapter struct {
 	homeDir string
 
-	// scans remembers how far each rollout has been read, by its uncompressed
-	// name. Rollouts are only ever appended to, so listing sessions again
-	// reads just the new part.
-	// scanMu is held while scanning, so overlapping requests share one pass.
-	scanMu sync.Mutex
-	scans  map[rolloutPart]*codexScan
-
-	headerMu sync.Mutex
-	headers  map[string]rolloutHeader
-}
-
-// codexScan is the metadata found in the first offset bytes of a rollout.
-type codexScan struct {
-	info   sessionInfo
-	offset int64
-	stat   os.FileInfo
-	// latest also covers a last line that was still incomplete.
-	latest sessionInfo
+	// headers and scans are apart so that finding a session does not have to
+	// wait for a scan in progress.
+	headers scanCache[codexHeader]
+	scans   scanCache[codexScan]
 }
 
 // NewCodexAdapter creates a new Codex CLI session adapter.
@@ -47,7 +33,12 @@ func NewCodexAdapter() (*CodexAdapter, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to get home directory: %w", err)
 	}
-	return &CodexAdapter{homeDir: homeDir}, nil
+	cacheDir := filepath.Join(homeDir, ".cache", "ai-sessions")
+	return &CodexAdapter{
+		homeDir: homeDir,
+		headers: scanCache[codexHeader]{path: filepath.Join(cacheDir, "codex-headers.gob")},
+		scans:   scanCache[codexScan]{path: filepath.Join(cacheDir, "codex-sessions.gob")},
+	}, nil
 }
 
 // Name returns the adapter name.
@@ -60,17 +51,6 @@ type codexEntry struct {
 	Type      string                 `json:"type"`
 	Timestamp string                 `json:"timestamp,omitempty"`
 	Payload   map[string]interface{} `json:"payload,omitempty"`
-}
-
-// sessionInfo holds parsed information about a Codex session.
-type sessionInfo struct {
-	ID                    string
-	CWD                   string
-	FirstUserMessage      string
-	FirstMessageTimestamp string
-	SessionMetaTimestamp  string
-	FilePath              string
-	UserMessageCount      int
 }
 
 // parseCodexTimestamp parses timestamps produced by Codex rollout files.
@@ -96,6 +76,13 @@ func parseCodexTimestamp(ts string) (time.Time, error) {
 // ListSessions returns all Codex sessions for the given project.
 // If projectPath is empty, returns sessions from ALL projects.
 func (c *CodexAdapter) ListSessions(projectPath string, limit int) ([]Session, error) {
+	return c.ListSessionsContext(context.Background(), projectPath, limit)
+}
+
+// ListSessionsContext implements ContextLister. What was read before the
+// request is cancelled is remembered, so trying again continues from there.
+func (c *CodexAdapter) ListSessionsContext(ctx context.Context, projectPath string, limit int) ([]Session, error) {
+	defer c.saveScans()
 	if projectPath != "" {
 		// Get absolute path and resolve symlinks
 		absolute, err := filepath.Abs(projectPath)
@@ -109,8 +96,11 @@ func (c *CodexAdapter) ListSessions(projectPath string, limit int) ([]Session, e
 	}
 
 	sessions := []Session{}
-	for _, file := range c.currentRollouts(c.rolloutFiles()) {
-		info, err := c.scanSession(file)
+	for _, file := range c.currentRollouts(ctx, c.rolloutFiles()) {
+		info, err := c.scanSession(ctx, file)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err != nil || info.CWD == "" || projectPath != "" && !info.CWDMatches(projectPath) {
 			continue
 		}
@@ -121,7 +111,7 @@ func (c *CodexAdapter) ListSessions(projectPath string, limit int) ([]Session, e
 			ProjectPath:      info.CWD,
 			FirstMessage:     info.FirstUserMessage,
 			UserMessageCount: info.UserMessageCount,
-			FilePath:         info.FilePath,
+			FilePath:         file,
 		}
 
 		// Parse timestamp
@@ -151,11 +141,11 @@ func (c *CodexAdapter) ListSessions(projectPath string, limit int) ([]Session, e
 
 // scanSession extracts the information of the session whose newest rollout is
 // given, combining all of its parts.
-func (c *CodexAdapter) scanSession(current string) (*sessionInfo, error) {
-	parts, _ := c.sessionParts(current)
+func (c *CodexAdapter) scanSession(ctx context.Context, current string) (*sessionInfo, error) {
+	parts, _ := c.sessionParts(ctx, current)
 	var session sessionInfo
 	for _, part := range parts {
-		info, err := c.scanRollout(part)
+		info, err := c.scanRollout(ctx, part)
 		if err != nil {
 			if part.path != current {
 				continue // Still list the session; reading it reports the error
@@ -163,7 +153,7 @@ func (c *CodexAdapter) scanSession(current string) (*sessionInfo, error) {
 			return nil, err
 		}
 		if session.ID == "" {
-			session = *info
+			session = info
 			continue
 		}
 		session.UserMessageCount += info.UserMessageCount
@@ -175,7 +165,7 @@ func (c *CodexAdapter) scanSession(current string) (*sessionInfo, error) {
 			session.FirstMessageTimestamp = info.FirstMessageTimestamp
 		}
 	}
-	session.FilePath = current
+	session.CWD = resolveCWD(session.CWD)
 	return &session, nil
 }
 
@@ -213,148 +203,6 @@ func (c *CodexAdapter) findRolloutFiles(root string) ([]string, error) {
 func isCodexMessage(h recordHead) bool {
 	return (h.Type == "" || h.Type == "response_item") &&
 		(h.NestedType == "" || h.NestedType == "message")
-}
-
-// wantCodexMetadata selects the records that describe a session: its metadata,
-// and the user messages that are counted.
-func wantCodexMetadata(head []byte) bool {
-	h := parseRecordHead(head, "payload")
-	return h.Type == "session_meta" || h.Type == "turn_context" ||
-		isCodexMessage(h) && (h.NestedRole == "" || h.NestedRole == "user")
-}
-
-// scanRollout reads part of a Codex rollout to extract session information,
-// resuming from the previous scan if the file has only grown since.
-func (c *CodexAdapter) scanRollout(part rolloutPart) (*sessionInfo, error) {
-	c.scanMu.Lock()
-	defer c.scanMu.Unlock()
-
-	filePath := part.path
-	key := rolloutPart{path: plainRolloutPath(filePath), end: part.end}
-	scan := c.scans[key]
-	if scan != nil {
-		stat, err := os.Stat(filePath)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read rollout file: %w", err)
-		}
-		if !os.SameFile(stat, scan.stat) || stat.Size() < scan.stat.Size() {
-			scan = nil // Replaced or rewritten: start over
-		} else if stat.Size() == scan.stat.Size() && stat.ModTime().Equal(scan.stat.ModTime()) {
-			info := scan.latest
-			info.FilePath = filePath // It may have switched form while being opened
-			return &info, nil
-		} else if isCompressed(filePath) {
-			scan = nil // Compressed files are never appended to
-		}
-	}
-	if scan == nil {
-		scan = &codexScan{info: sessionInfo{FilePath: filePath}}
-	}
-
-	content, err := part.open(scan.offset)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read rollout file: %w", err)
-	}
-	defer content.Close()
-
-	next := codexScan{info: scan.info, stat: content.info}
-	next.latest = next.info
-	reader := newJSONLReader(content, wantCodexMetadata)
-	for {
-		record, err := reader.next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return nil, fmt.Errorf("error scanning rollout file: %w", err)
-		}
-		if !record.complete {
-			// Read this line again next time, when it may be finished.
-			reader.offset -= record.size
-			next.latest = next.info
-			c.applyRecord(&next.latest, record)
-			break
-		}
-		c.applyRecord(&next.info, record)
-		next.latest = next.info
-	}
-	next.offset = scan.offset + reader.offset
-
-	if c.scans == nil {
-		c.scans = make(map[rolloutPart]*codexScan)
-	}
-	c.scans[key] = &next
-	info := next.latest
-	return &info, nil
-}
-
-// applyRecord updates session information from one rollout record.
-func (c *CodexAdapter) applyRecord(info *sessionInfo, record jsonlRecord) {
-	if record.tooLarge {
-		return // GetSession reports the omitted message
-	}
-	var entry codexEntry
-	if err := json.Unmarshal(record.data, &entry); err != nil {
-		return // Skip malformed lines
-	}
-
-	switch entry.Type {
-	case "session_meta":
-		info.setCWD(entry.Payload)
-		if id, ok := entry.Payload["id"].(string); ok && info.ID == "" {
-			info.ID = id
-		}
-		if ts, ok := entry.Payload["timestamp"].(string); ok && info.SessionMetaTimestamp == "" {
-			info.SessionMetaTimestamp = ts
-		}
-
-	case "turn_context":
-		info.setCWD(entry.Payload)
-
-	case "response_item":
-		if entry.Payload["type"] != "message" || entry.Payload["role"] != "user" {
-			return
-		}
-		content, ok := entry.Payload["content"].([]interface{})
-		if !ok {
-			return
-		}
-		text := c.stripSessionPrefixes(c.extractUserText(content))
-		if text == "" {
-			return
-		}
-
-		info.UserMessageCount++
-		if info.FirstUserMessage == "" {
-			// Cloned so the cached line does not keep the whole message alive.
-			info.FirstUserMessage = strings.Clone(c.extractFirstLine(text))
-			info.FirstMessageTimestamp = entry.Timestamp
-			if info.FirstMessageTimestamp == "" {
-				info.FirstMessageTimestamp = info.SessionMetaTimestamp
-			}
-		}
-	}
-}
-
-// setCWD records the first working directory seen, resolved to its real path.
-func (info *sessionInfo) setCWD(payload map[string]interface{}) {
-	cwd, ok := payload["cwd"].(string)
-	if !ok || info.CWD != "" {
-		return
-	}
-	if resolved, err := filepath.EvalSymlinks(cwd); err == nil {
-		info.CWD = resolved
-	} else {
-		info.CWD = filepath.Clean(cwd)
-	}
-}
-
-// CWDMatches checks if the session's CWD matches the target path.
-func (info *sessionInfo) CWDMatches(targetPath string) bool {
-	if info.CWD == "" {
-		return false
-	}
-	return info.CWD == targetPath
 }
 
 // extractUserText extracts text from Codex content blocks.
@@ -467,9 +315,11 @@ func (c *CodexAdapter) extractFirstLine(text string) string {
 
 // GetSession retrieves the full content of a Codex session with pagination.
 func (c *CodexAdapter) GetSession(sessionID string, page, pageSize int) ([]Message, error) {
-	files := c.currentRollouts(c.rolloutFiles())
+	ctx := context.Background()
+	defer c.saveScans()
+	files := c.currentRollouts(ctx, c.rolloutFiles())
 	i := slices.IndexFunc(files, func(file string) bool {
-		header, err := c.readHeader(file)
+		header, err := c.readHeader(ctx, file)
 		return err == nil && header.ID == sessionID
 	})
 	if i < 0 {
@@ -489,7 +339,7 @@ func (c *CodexAdapter) VisitMessages(session Session, visit func(Message) error)
 // visitSession reads the messages of the session whose newest rollout is given,
 // one at a time and across all of its parts.
 func (c *CodexAdapter) visitSession(current string, visit func(Message) error) error {
-	parts, complete := c.sessionParts(current)
+	parts, complete := c.sessionParts(context.Background(), current)
 	if !complete {
 		if err := visit(missingHistoryMessage()); err != nil {
 			return err

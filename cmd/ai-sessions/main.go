@@ -154,7 +154,10 @@ func addListSessionsTool(server *mcp.Server, adaptersMap map[string]adapters.Ses
 
 		// Query each adapter
 		for _, adapter := range adaptersToQuery {
-			sessions, err := adapter.ListSessions(args.ProjectPath, args.Limit)
+			sessions, err := listSessions(ctx, adapter, args.ProjectPath, args.Limit)
+			if ctx.Err() != nil {
+				return nil, nil, ctx.Err()
+			}
 			if err != nil {
 				// Log error but continue with other adapters
 				log.Printf("Error listing sessions for %s: %v", adapter.Name(), err)
@@ -300,7 +303,10 @@ func indexSessions(ctx context.Context, adaptersMap map[string]adapters.SessionA
 
 	// Index sessions from each adapter
 	for _, adapter := range adaptersToQuery {
-		sessions := listProjectSessions(adapter, projectPaths)
+		sessions := listProjectSessions(ctx, adapter, projectPaths)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 
 		for _, session := range sessions {
 			if ctx.Err() != nil {
@@ -340,15 +346,27 @@ func indexSessions(ctx context.Context, adaptersMap map[string]adapters.SessionA
 	return nil
 }
 
+// listSessions lists an adapter's sessions, stopping early if the request is
+// cancelled and the adapter can do so.
+func listSessions(ctx context.Context, adapter adapters.SessionAdapter, projectPath string, limit int) ([]adapters.Session, error) {
+	if lister, ok := adapter.(adapters.ContextLister); ok {
+		return lister.ListSessionsContext(ctx, projectPath, limit)
+	}
+	return adapter.ListSessions(projectPath, limit)
+}
+
 // listProjectSessions returns all of an adapter's sessions recorded under any
 // of the given names of a project, each of them once.
-func listProjectSessions(adapter adapters.SessionAdapter, projectPaths []string) []adapters.Session {
+func listProjectSessions(ctx context.Context, adapter adapters.SessionAdapter, projectPaths []string) []adapters.Session {
 	var sessions []adapters.Session
 	// A file can hold many sessions, and a session can be split over files.
 	type key struct{ id, file string }
 	listed := make(map[key]bool)
 	for _, path := range projectPaths {
-		found, err := adapter.ListSessions(path, 0)
+		found, err := listSessions(ctx, adapter, path, 0)
+		if ctx.Err() != nil {
+			return nil
+		}
 		if err != nil {
 			log.Printf("Error listing sessions for %s: %v", adapter.Name(), err)
 			continue

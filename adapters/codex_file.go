@@ -52,7 +52,7 @@ func openRolloutFile(path string, offset int64) (*rolloutContent, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &rolloutContent{Reader: content, info: info, close: func() { file.Close() }}, nil
+		return &rolloutContent{Reader: content, info: info, plain: file, close: func() { file.Close() }}, nil
 	}
 
 	file, content, info, err := openSnapshot(path, 0)
@@ -78,6 +78,7 @@ func openRolloutFile(path string, offset int64) (*rolloutContent, error) {
 type rolloutContent struct {
 	io.Reader
 	info  os.FileInfo // the file on disk, whichever form it is in
+	plain *os.File    // nil if the file is compressed
 	close func()
 }
 

@@ -164,7 +164,7 @@ func TestOpenRolloutFindsOtherForm(t *testing.T) {
 	}
 }
 
-func TestReadSessionFileLimitsUncompressedSize(t *testing.T) {
+func TestReadSessionTextLimitsUncompressedSize(t *testing.T) {
 	text := strings.Repeat("a", 1000)
 	path := filepath.Join(t.TempDir(), "rollout-one.jsonl")
 	for _, compress := range []bool{false, true} {
@@ -174,11 +174,11 @@ func TestReadSessionFileLimitsUncompressedSize(t *testing.T) {
 		if compress {
 			path = compressRollout(t, path)
 		}
-		if data, ok, err := ReadSessionFile(path, 1000); err != nil || !ok || string(data) != text {
-			t.Errorf("%s: got %d bytes, %v, %v", path, len(data), ok, err)
+		if got, ok, err := ReadSessionText(path, 1000); err != nil || !ok || string(got.Data) != text {
+			t.Errorf("%s: got %d bytes, %v, %v", path, len(got.Data), ok, err)
 		}
-		if data, ok, err := ReadSessionFile(path, 999); err != nil || ok || data != nil {
-			t.Errorf("%s: expected the limit to apply, got %d bytes, %v, %v", path, len(data), ok, err)
+		if got, ok, err := ReadSessionText(path, 999); err != nil || ok || got.Data != nil {
+			t.Errorf("%s: expected the limit to apply, got %d bytes, %v, %v", path, len(got.Data), ok, err)
 		}
 	}
 }

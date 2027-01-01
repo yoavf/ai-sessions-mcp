@@ -44,30 +44,51 @@ func (e *AuthError) Error() string {
 	return e.Message
 }
 
-// uploadFile uploads a transcript file to the AI Sessions API
-func uploadFile(apiURL, token, filePath, title string) error {
+// readTranscript returns the text to upload for a transcript file. It tells the
+// user if that is not exactly what is in the file.
+func readTranscript(filePath string) ([]byte, error) {
 	// Check file size before reading (5MB limit)
 	const maxSize = 5 * 1024 * 1024 // 5MB
 	stat, err := os.Stat(filePath)
 	if err != nil {
-		return fmt.Errorf("failed to read file: %w", err)
+		return nil, fmt.Errorf("failed to read file: %w", err)
 	}
 	if stat.Size() > maxSize {
 		fmt.Println()
 		fmt.Printf("\033[31m✗ Error:\033[0m File size (%.2f MB) exceeds the 5MB limit\n", float64(stat.Size())/1024/1024)
 		fmt.Println()
-		return fmt.Errorf("file too large")
+		return nil, fmt.Errorf("file too large")
 	}
-	// Codex compresses older sessions; upload the text, within the same limit
-	fileData, ok, err := adapters.ReadSessionFile(filePath, maxSize)
+	// Codex compresses older sessions, and splits those that were reverted to
+	// an earlier turn; upload the text of the whole session, within the limit
+	text, ok, err := adapters.ReadSessionText(filePath, maxSize)
 	if err != nil {
-		return fmt.Errorf("failed to read file: %w", err)
+		return nil, fmt.Errorf("failed to read file: %w", err)
 	}
 	if !ok {
 		fmt.Println()
-		fmt.Println("\033[31m✗ Error:\033[0m File size exceeds the 5MB limit once uncompressed")
+		fmt.Println("\033[31m✗ Error:\033[0m The full session exceeds the 5MB limit")
 		fmt.Println()
-		return fmt.Errorf("file too large")
+		return nil, fmt.Errorf("file too large")
+	}
+	if text.Files > 1 {
+		fmt.Println()
+		fmt.Printf("This session was reverted to an earlier turn, so it is stored in %d files.\n", text.Files)
+		fmt.Println("They will be uploaded as one conversation, without the turns that were undone.")
+	}
+	if text.Incomplete {
+		fmt.Println()
+		fmt.Println("\033[33m⚠ The earlier part of this session could not be found.\033[0m")
+		fmt.Println("Only the part after it will be uploaded.")
+	}
+	return text.Data, nil
+}
+
+// uploadFile uploads a transcript file to the AI Sessions API
+func uploadFile(apiURL, token, filePath, title string) error {
+	fileData, err := readTranscript(filePath)
+	if err != nil {
+		return err
 	}
 
 	// Show data responsibility notice

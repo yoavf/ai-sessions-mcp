@@ -127,6 +127,8 @@ aisessions upload
 
 Displays a searchable list of recent upload-compatible sessions from Claude Code, Codex, Gemini CLI, Mistral Vibe, and GitHub Copilot CLI. Use arrow keys to navigate and select a session to upload. opencode sessions remain available through the MCP server but are omitted from the upload picker because its current store is a shared SQLite database rather than one transcript file per session.
 
+A Codex session that was reverted to an earlier turn is stored in several files. It is uploaded as one conversation, without the turns that were undone.
+
 **Direct mode** (with file path):
 
 ```bash

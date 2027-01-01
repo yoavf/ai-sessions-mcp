@@ -258,7 +258,7 @@ func TestCacheUpgradesOlderDatabaseAndMarksPartialSessions(t *testing.T) {
 	if err := cache.IndexSession(session, "keyword from before"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cache.db.Exec("ALTER TABLE sessions DROP COLUMN content_truncated"); err != nil {
+	if _, err := cache.db.Exec("ALTER TABLE sessions DROP COLUMN content_truncated; PRAGMA user_version = 0"); err != nil {
 		t.Fatal(err)
 	}
 	if err := cache.Close(); err != nil {
@@ -319,6 +319,9 @@ func TestCacheUpgradeStartsOver(t *testing.T) {
 		if _, err := cache.db.Exec("ALTER TABLE sessions DROP COLUMN " + column); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, err := cache.db.Exec("PRAGMA user_version = 1"); err != nil {
+		t.Fatal(err)
 	}
 	cache.Close()
 	cache = open()
